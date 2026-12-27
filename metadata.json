@@ -1,0 +1,6 @@
+{
+  "name": "PropNexa",
+  "description": "Real estate channel partner distribution platform covering RERA-verified projects, immutable commission mandates, lead protection, bookings, reconciliations, payouts, and full 31-entity MERN architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
