@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import { Building2, ShieldCheck, Users } from 'lucide-react';
 import { apiFetch, formatDate, humanize } from '../lib/api';
 import type { AuthUser, LeadRecord } from '../types';
+import { PlotInventoryView } from './PlotInventoryView';
 import { ProjectsView } from './ProjectsView';
+import { TowerInventoryView } from './TowerInventoryView';
 
 interface BuilderViewProps {
   user: AuthUser | null;
@@ -13,6 +15,8 @@ interface BuilderViewProps {
 export function BuilderView({ user, onOpenAuth, onDataChanged }: BuilderViewProps) {
   const [builderLeads, setBuilderLeads] = useState<LeadRecord[]>([]);
   const [leadsAvailable, setLeadsAvailable] = useState(false);
+  const [inventoryRefreshKey, setInventoryRefreshKey] = useState(0);
+  const [inventoryTab, setInventoryTab] = useState<'towers' | 'plots'>('towers');
 
   useEffect(() => {
     if (!user) {
@@ -154,11 +158,58 @@ export function BuilderView({ user, onOpenAuth, onDataChanged }: BuilderViewProp
         </section>
       )}
 
+      {/* Inventory Uploader Switcher: High-Rise / Low-Rise Units vs Plotting Inventory */}
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1 w-fit">
+          <button
+            type="button"
+            onClick={() => setInventoryTab('towers')}
+            className={`whitespace-nowrap rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
+              inventoryTab === 'towers'
+                ? 'bg-white text-[#0F172A] shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            High-Rise &amp; Low-Rise Units
+          </button>
+          <button
+            type="button"
+            onClick={() => setInventoryTab('plots')}
+            className={`whitespace-nowrap rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
+              inventoryTab === 'plots'
+                ? 'bg-white text-[#0F172A] shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Plotting Inventory
+          </button>
+        </div>
+
+        {inventoryTab === 'towers' ? (
+          <TowerInventoryView
+            key={`towers-${inventoryRefreshKey}`}
+            user={user}
+            onOpenAuth={onOpenAuth}
+            onDataChanged={onDataChanged}
+          />
+        ) : (
+          <PlotInventoryView
+            key={`plots-${inventoryRefreshKey}`}
+            user={user}
+            onOpenAuth={onOpenAuth}
+            onDataChanged={onDataChanged}
+          />
+        )}
+      </div>
+
       {/* Embedded live Projects & Mandates Manager */}
       <ProjectsView
         user={user}
         onOpenAuth={onOpenAuth}
-        onDataChanged={onDataChanged}
+        onDataChanged={() => {
+          setInventoryRefreshKey((k) => k + 1);
+          onDataChanged();
+        }}
       />
     </div>
   );

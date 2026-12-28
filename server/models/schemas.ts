@@ -136,11 +136,13 @@ const ProjectSchema = new Schema(
     builder_id: { type: String, required: true },
     project_name: { type: String, required: true },
     category: { type: String, enum: ['RESIDENTIAL', 'COMMERCIAL', 'PLOTS', 'VILLAS'], required: true },
+    build_type: { type: String, enum: ['HIGH_RISE', 'LOW_RISE', 'PLOTS', 'COMMERCIAL', 'VILLAS'], default: null },
     city: { type: String, required: true },
     address: { type: String, required: true },
     rera_ref: { type: String, required: true },
     cover_image_url: { type: String, default: '' },
     summary: { type: String, default: '' },
+    price_per_sqyd: { type: Schema.Types.Decimal128, default: null },
     status: {
       type: String,
       enum: ['ACTIVE', 'PENDING_APPROVAL', 'REJECTED', 'DRAFT', 'PAUSED', 'ARCHIVED'],
@@ -156,6 +158,53 @@ const ProjectSchema = new Schema(
 );
 ProjectSchema.index({ city: 1, category: 1, status: 1 });
 ProjectSchema.index({ builder_id: 1, status: 1 });
+
+// 9b. plot_units (individual plot inventory for PLOTS projects)
+const PlotUnitSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    plot_id: { type: String, required: true, unique: true },
+    project_id: { type: String, required: true, index: true },
+    plot_no: { type: String, required: true },
+    size_sqyd: { type: Number, required: true },
+    status: {
+      type: String,
+      enum: ['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD'],
+      default: 'AVAILABLE',
+    },
+    created_by: { type: String, default: null },
+    created_at: { type: Date, default: Date.now },
+    updated_at: { type: Date, default: Date.now },
+  },
+  { ...baseOpts, collection: 'plot_units' }
+);
+PlotUnitSchema.index({ project_id: 1, plot_no: 1 }, { unique: true });
+PlotUnitSchema.index({ project_id: 1, status: 1 });
+
+// 9c. tower_units (individual unit inventory for high-rise / low-rise / residential / commercial projects)
+const TowerUnitSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    unit_id: { type: String, required: true, unique: true },
+    project_id: { type: String, required: true, index: true },
+    phase: { type: String, required: true, trim: true },
+    tower: { type: String, required: true, trim: true },
+    unit_no: { type: String, required: true, trim: true },
+    selling_price: { type: Schema.Types.Decimal128, required: true },
+    area_sqft: { type: String, default: '' },
+    status: {
+      type: String,
+      enum: ['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD'],
+      default: 'AVAILABLE',
+    },
+    created_by: { type: String, default: null },
+    created_at: { type: Date, default: Date.now },
+    updated_at: { type: Date, default: Date.now },
+  },
+  { ...baseOpts, collection: 'tower_units' }
+);
+TowerUnitSchema.index({ project_id: 1, phase: 1, tower: 1, unit_no: 1 }, { unique: true });
+TowerUnitSchema.index({ project_id: 1, status: 1 });
 
 // 10. project_documents
 const ProjectDocumentSchema = new Schema(
@@ -601,6 +650,8 @@ export const Models = {
   Builder: makeModel('Builder', BuilderSchema),
   BuilderMember: makeModel('BuilderMember', BuilderMemberSchema),
   Project: makeModel('Project', ProjectSchema),
+  PlotUnit: makeModel('PlotUnit', PlotUnitSchema),
+  TowerUnit: makeModel('TowerUnit', TowerUnitSchema),
   ProjectDocument: makeModel('ProjectDocument', ProjectDocumentSchema),
   ProjectMedia: makeModel('ProjectMedia', ProjectMediaSchema),
   InventorySnapshot: makeModel('InventorySnapshot', InventorySnapshotSchema),

@@ -13,6 +13,8 @@ export interface DbState {
   builders: Record<string, any>[];
   builder_members: Record<string, any>[];
   projects: Record<string, any>[];
+  plot_units: Record<string, any>[];
+  tower_units: Record<string, any>[];
   project_documents: Record<string, any>[];
   project_media: Record<string, any>[];
   inventory_snapshots: Record<string, any>[];
@@ -237,6 +239,7 @@ export function buildSeedState(): DbState {
       builder_id: 'bd-aurum',
       project_name: 'Aurum Crest Residences',
       category: 'RESIDENTIAL',
+      build_type: 'HIGH_RISE',
       city: 'Gurugram',
       address: 'Sector 65, Golf Course Extension Road, Gurugram',
       rera_ref: 'RC/REP/HARERA/GGM/714/446/2025/48',
@@ -251,6 +254,7 @@ export function buildSeedState(): DbState {
       builder_id: 'bd-veritas',
       project_name: 'Veritas Axis One',
       category: 'COMMERCIAL',
+      build_type: 'HIGH_RISE',
       city: 'Noida',
       address: 'Plot C-14, Sector 132, Noida Expressway',
       rera_ref: 'UPRERAPRJ518290',
@@ -265,6 +269,7 @@ export function buildSeedState(): DbState {
       builder_id: 'bd-sahyadri',
       project_name: 'Sahyadri Courtyard Villas',
       category: 'VILLAS',
+      build_type: 'LOW_RISE',
       city: 'Pune',
       address: 'Baner-Pashan Link Road, Pune',
       rera_ref: 'P52100054822',
@@ -279,6 +284,7 @@ export function buildSeedState(): DbState {
       builder_id: 'bd-veritas',
       project_name: 'Veritas Parkview Canopy',
       category: 'RESIDENTIAL',
+      build_type: 'LOW_RISE',
       city: 'Bengaluru',
       address: 'Whitefield Main Road, Opposite Inner Circle Park',
       rera_ref: 'PRM/KA/RERA/1251/446/PR/240921/006214',
@@ -287,6 +293,58 @@ export function buildSeedState(): DbState {
       status: 'ACTIVE',
       created_at: daysAgo(50),
     },
+    {
+      _id: 'prj-deep-city-4',
+      project_id: 'prj-deep-city-4',
+      builder_id: 'bd-aurum',
+      project_name: 'Deep City Phase 4',
+      category: 'PLOTS',
+      build_type: 'PLOTS',
+      city: 'Gurugram',
+      address: 'Sector 88, Dwarka Expressway Corridor, Gurugram',
+      rera_ref: 'RC/REP/HARERA/GGM/842/574/2026/19',
+      cover_image_url: '/src/assets/images/project_pune_villas_1798364280369.jpg',
+      summary: 'RERA-approved residential plotting enclave with wide 9m/12m internal roads, gated entry, and ready-to-register plots.',
+      price_per_sqyd: '14000.00',
+      status: 'ACTIVE',
+      created_at: daysAgo(15),
+    },
+  ];
+
+  const plot_units = [
+    { _id: 'plt-dc4-375', plot_id: 'plt-dc4-375', project_id: 'prj-deep-city-4', plot_no: '375', size_sqyd: 283, status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(2) },
+    { _id: 'plt-dc4-1', plot_id: 'plt-dc4-1', project_id: 'prj-deep-city-4', plot_no: '1', size_sqyd: 146, status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(2) },
+    { _id: 'plt-dc4-47', plot_id: 'plt-dc4-47', project_id: 'prj-deep-city-4', plot_no: '47', size_sqyd: 100, status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(2) },
+    { _id: 'plt-dc4-56', plot_id: 'plt-dc4-56', project_id: 'prj-deep-city-4', plot_no: '56', size_sqyd: 160, status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(2) },
+    { _id: 'plt-dc4-114', plot_id: 'plt-dc4-114', project_id: 'prj-deep-city-4', plot_no: '114', size_sqyd: 100, status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(2) },
+    { _id: 'plt-dc4-115', plot_id: 'plt-dc4-115', project_id: 'prj-deep-city-4', plot_no: '115', size_sqyd: 100, status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(2) },
+    { _id: 'plt-dc4-145', plot_id: 'plt-dc4-145', project_id: 'prj-deep-city-4', plot_no: '145', size_sqyd: 151, status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(2) },
+    { _id: 'plt-dc4-159', plot_id: 'plt-dc4-159', project_id: 'prj-deep-city-4', plot_no: '159', size_sqyd: 100, status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(2) },
+    { _id: 'plt-dc4-204', plot_id: 'plt-dc4-204', project_id: 'prj-deep-city-4', plot_no: '204', size_sqyd: 150, status: 'BOOKED', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(1) },
+    { _id: 'plt-dc4-312', plot_id: 'plt-dc4-312', project_id: 'prj-deep-city-4', plot_no: '312', size_sqyd: 120, status: 'SOLD', created_by: uBuilder1, created_at: daysAgo(12), updated_at: daysAgo(1) },
+  ];
+
+  const tower_units = [
+    // Aurum Crest Residences (High-Rise)
+    { _id: 'tu-aur-1', unit_id: 'tu-aur-1', project_id: 'prj-aurum-crest', phase: 'Phase 1', tower: 'Tower 1', unit_no: 'A-801', selling_price: '44500000.00', area_sqft: '2,450 sq ft', status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(20), updated_at: daysAgo(2) },
+    { _id: 'tu-aur-2', unit_id: 'tu-aur-2', project_id: 'prj-aurum-crest', phase: 'Phase 1', tower: 'Tower 1', unit_no: 'A-1203', selling_price: '46500000.00', area_sqft: '2,450 sq ft', status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(20), updated_at: daysAgo(2) },
+    { _id: 'tu-aur-3', unit_id: 'tu-aur-3', project_id: 'prj-aurum-crest', phase: 'Phase 1', tower: 'Tower 1', unit_no: 'A-1402', selling_price: '46000000.00', area_sqft: '2,450 sq ft', status: 'BOOKED', created_by: uBuilder1, created_at: daysAgo(28), updated_at: daysAgo(5) },
+    { _id: 'tu-aur-4', unit_id: 'tu-aur-4', project_id: 'prj-aurum-crest', phase: 'Phase 1', tower: 'Tower 2', unit_no: 'B-904', selling_price: '47200000.00', area_sqft: '2,520 sq ft', status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(18), updated_at: daysAgo(2) },
+    { _id: 'tu-aur-5', unit_id: 'tu-aur-5', project_id: 'prj-aurum-crest', phase: 'Phase 2', tower: 'Tower 3', unit_no: 'C-1501', selling_price: '71000000.00', area_sqft: '3,850 sq ft', status: 'AVAILABLE', created_by: uBuilder1, created_at: daysAgo(15), updated_at: daysAgo(1) },
+    { _id: 'tu-aur-6', unit_id: 'tu-aur-6', project_id: 'prj-aurum-crest', phase: 'Phase 1', tower: 'Tower 2', unit_no: 'B-401', selling_price: '44000000.00', area_sqft: '2,450 sq ft', status: 'SOLD', created_by: uBuilder1, created_at: daysAgo(35), updated_at: daysAgo(10) },
+    // Veritas Parkview Canopy (Low-Rise)
+    { _id: 'tu-can-1', unit_id: 'tu-can-1', project_id: 'prj-veritas-canopy', phase: 'Phase 1', tower: 'Tower 1', unit_no: '101', selling_price: '18500000.00', area_sqft: '1,820 sq ft', status: 'AVAILABLE', created_by: uBuilder2, created_at: daysAgo(14), updated_at: daysAgo(2) },
+    { _id: 'tu-can-2', unit_id: 'tu-can-2', project_id: 'prj-veritas-canopy', phase: 'Phase 1', tower: 'Tower 1', unit_no: '202', selling_price: '19200000.00', area_sqft: '1,820 sq ft', status: 'AVAILABLE', created_by: uBuilder2, created_at: daysAgo(14), updated_at: daysAgo(2) },
+    { _id: 'tu-can-3', unit_id: 'tu-can-3', project_id: 'prj-veritas-canopy', phase: 'Phase 1', tower: 'Tower 2', unit_no: '304', selling_price: '21500000.00', area_sqft: '1,960 sq ft', status: 'REQUESTED', created_by: uBuilder2, created_at: daysAgo(10), updated_at: daysAgo(1) },
+    { _id: 'tu-can-4', unit_id: 'tu-can-4', project_id: 'prj-veritas-canopy', phase: 'Phase 2', tower: 'Tower 3', unit_no: '104', selling_price: '22500000.00', area_sqft: '2,040 sq ft', status: 'SOLD', created_by: uBuilder2, created_at: daysAgo(22), updated_at: daysAgo(8) },
+    // Veritas Axis One (High-Rise Commercial)
+    { _id: 'tu-ax-1', unit_id: 'tu-ax-1', project_id: 'prj-veritas-axis', phase: 'Phase 1', tower: 'Tower 1', unit_no: 'T1-502', selling_price: '16500000.00', area_sqft: '1,350 sq ft', status: 'AVAILABLE', created_by: uBuilder2, created_at: daysAgo(18), updated_at: daysAgo(3) },
+    { _id: 'tu-ax-2', unit_id: 'tu-ax-2', project_id: 'prj-veritas-axis', phase: 'Phase 1', tower: 'Tower 2', unit_no: 'T2-804', selling_price: '28000000.00', area_sqft: '2,200 sq ft', status: 'BOOKED', created_by: uBuilder2, created_at: daysAgo(14), updated_at: daysAgo(4) },
+    { _id: 'tu-ax-3', unit_id: 'tu-ax-3', project_id: 'prj-veritas-axis', phase: 'Phase 1', tower: 'Tower 2', unit_no: 'T2-601', selling_price: '24500000.00', area_sqft: '1,950 sq ft', status: 'SOLD', created_by: uBuilder2, created_at: daysAgo(30), updated_at: daysAgo(12) },
+    // Sahyadri Courtyard Villas (Low-Rise)
+    { _id: 'tu-sah-1', unit_id: 'tu-sah-1', project_id: 'prj-sahyadri-grove', phase: 'Phase 1', tower: 'Cluster A', unit_no: 'V-08', selling_price: '39500000.00', area_sqft: '3,400 sq ft', status: 'AVAILABLE', created_by: uOps1, created_at: daysAgo(25), updated_at: daysAgo(3) },
+    { _id: 'tu-sah-2', unit_id: 'tu-sah-2', project_id: 'prj-sahyadri-grove', phase: 'Phase 1', tower: 'Cluster B', unit_no: 'V-14', selling_price: '42000000.00', area_sqft: '3,400 sq ft', status: 'BOOKED', created_by: uOps1, created_at: daysAgo(18), updated_at: daysAgo(2) },
+    { _id: 'tu-sah-3', unit_id: 'tu-sah-3', project_id: 'prj-sahyadri-grove', phase: 'Phase 2', tower: 'Cluster C', unit_no: 'V-22', selling_price: '45500000.00', area_sqft: '3,620 sq ft', status: 'SOLD', created_by: uOps1, created_at: daysAgo(40), updated_at: daysAgo(14) },
   ];
 
   const project_documents = [
@@ -315,6 +373,8 @@ export function buildSeedState(): DbState {
     { _id: id(), inventory_id: id(), project_id: 'prj-sahyadri-grove', unit_type: '4 BHK Courtyard Villa', available_units: 7, area_sqft: '3,400 sq ft', price_from: '38000000.00', price_to: '46500000.00', currency: 'INR', as_of_at: daysAgo(16) },
     // Fresh snapshot for Veritas Canopy
     { _id: id(), inventory_id: id(), project_id: 'prj-veritas-canopy', unit_type: '3 BHK Parkview', available_units: 19, area_sqft: '1,820 sq ft', price_from: '18500000.00', price_to: '23500000.00', currency: 'INR', as_of_at: daysAgo(2) },
+    // Plotting snapshot for Deep City Phase 4
+    { _id: id(), inventory_id: id(), project_id: 'prj-deep-city-4', unit_type: 'Residential Plots', available_units: 8, area_sqft: '100 – 283 sq yd', price_from: '1400000.00', price_to: '3962000.00', currency: 'INR', as_of_at: daysAgo(1) },
   ];
 
   const builder_agreements = [
@@ -328,6 +388,7 @@ export function buildSeedState(): DbState {
     { _id: 'mnd-axis', mandate_id: 'mnd-axis', project_id: 'prj-veritas-axis', agreement_id: 'agr-veritas-01', route: 'PLATFORM_MEDIATED', status: 'ACTIVE' },
     { _id: 'mnd-sahyadri', mandate_id: 'mnd-sahyadri', project_id: 'prj-sahyadri-grove', agreement_id: 'agr-sahyadri-01', route: 'DIRECT_BUILDER', status: 'ACTIVE' },
     { _id: 'mnd-canopy', mandate_id: 'mnd-canopy', project_id: 'prj-veritas-canopy', agreement_id: 'agr-veritas-01', route: 'PLATFORM_MEDIATED', status: 'ACTIVE' },
+    { _id: 'mnd-deep-city-4', mandate_id: 'mnd-deep-city-4', project_id: 'prj-deep-city-4', agreement_id: 'agr-aurum-01', route: 'PLATFORM_MEDIATED', status: 'ACTIVE' },
   ];
 
   const mandate_versions = [
@@ -584,6 +645,8 @@ export function buildSeedState(): DbState {
     builders,
     builder_members,
     projects,
+    plot_units,
+    tower_units,
     project_documents,
     project_media,
     inventory_snapshots,

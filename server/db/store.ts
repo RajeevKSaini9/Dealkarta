@@ -24,6 +24,8 @@ const MODEL_MAP: Record<keyof DbState, any> = {
   builders: Models.Builder,
   builder_members: Models.BuilderMember,
   projects: Models.Project,
+  plot_units: Models.PlotUnit,
+  tower_units: Models.TowerUnit,
   project_documents: Models.ProjectDocument,
   project_media: Models.ProjectMedia,
   inventory_snapshots: Models.InventorySnapshot,
@@ -218,4 +220,19 @@ export async function updateDoc<K extends keyof DbState>(
     writeLocalAtomic(state);
   }
   return updated;
+}
+
+export async function removeDoc<K extends keyof DbState>(
+  collection: K,
+  matchFn: (doc: Record<string, any>) => boolean
+): Promise<Record<string, any> | null> {
+  const idx = state[collection].findIndex(matchFn);
+  if (idx === -1) return null;
+  const [removed] = state[collection].splice(idx, 1);
+  if (activeMode === 'mongodb') {
+    await MODEL_MAP[collection].deleteOne({ _id: removed._id });
+  } else {
+    writeLocalAtomic(state);
+  }
+  return removed;
 }

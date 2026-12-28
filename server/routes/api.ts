@@ -14,7 +14,7 @@ import {
   DEFAULT_TIER_PROGRAM,
   type PolicyEntry,
 } from '../db/seedData.js';
-import { appendDoc, getDb, getPersistenceMode, saveCollections, updateDoc } from '../db/store.js';
+import { appendDoc, getDb, getPersistenceMode, removeDoc, saveCollections, updateDoc } from '../db/store.js';
 import {
   addDec,
   calculateCommissionSnapshot,
@@ -359,9 +359,26 @@ function hydrateProjectCard(project: Record<string, any>, includeRates = true) {
   const documents = db.project_documents.filter((d) => d.project_id === project.project_id);
   const media = db.project_media.filter((m) => m.project_id === project.project_id);
   const leadCount = db.leads.filter((l) => l.project_id === project.project_id).length;
+  const projectPlots =
+    project.category === 'PLOTS'
+      ? (db.plot_units || []).filter((pl) => pl.project_id === project.project_id)
+      : [];
+  const projectUnits =
+    project.category !== 'PLOTS'
+      ? (db.tower_units || []).filter((tu) => tu.project_id === project.project_id)
+      : [];
+  const resolvedBuildType =
+    project.build_type ||
+    (project.category === 'PLOTS'
+      ? 'PLOTS'
+      : project.category === 'VILLAS'
+      ? 'LOW_RISE'
+      : 'HIGH_RISE');
 
   return {
     ...project,
+    build_type: resolvedBuildType,
+    price_per_sqyd: includeRates ? (project.price_per_sqyd ?? null) : null,
     builder_name: builder?.brand_name || 'Developer',
     builder_verification: builder?.verification_status || 'PENDING',
     rates_hidden: !includeRates,
@@ -382,6 +399,10 @@ function hydrateProjectCard(project: Record<string, any>, includeRates = true) {
     total_doc_count: documents.length,
     media_count: media.length,
     lead_count: leadCount,
+    plot_count: projectPlots.length,
+    available_plot_count: projectPlots.filter((pl) => pl.status === 'AVAILABLE').length,
+    tower_unit_count: projectUnits.length,
+    available_tower_unit_count: projectUnits.filter((tu) => tu.status === 'AVAILABLE').length,
   };
 }
 
@@ -1568,11 +1589,13 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
         builder_id: z.string().min(1),
         project_name: z.string().trim().min(3).max(140),
         category: z.enum(['RESIDENTIAL', 'COMMERCIAL', 'PLOTS', 'VILLAS']),
+        build_type: z.enum(['HIGH_RISE', 'LOW_RISE', 'PLOTS', 'COMMERCIAL', 'VILLAS']).optional(),
         city: z.string().trim().min(2).max(60),
         address: z.string().trim().min(5).max(220),
         rera_ref: z.string().trim().min(4).max(100),
         summary: z.string().trim().max(400).optional(),
         cover_image_url: z.string().trim().max(300).optional(),
+        price_per_sqyd: decimalString.optional().or(z.literal('')),
         route: z.enum(['DIRECT_BUILDER', 'PLATFORM_MEDIATED']).default('PLATFORM_MEDIATED'),
         rate_type: z.enum(['PERCENTAGE', 'FIXED', 'PER_SQYD', 'PER_UNIT']).default('PERCENTAGE'),
         rate_value: decimalString.default('3.00'),
@@ -1639,12 +1662,20 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
       builder_id: body.builder_id,
       project_name: body.project_name,
       category: body.category,
+      build_type:
+        body.category === 'PLOTS'
+          ? 'PLOTS'
+          : body.build_type || (body.category === 'VILLAS' ? 'LOW_RISE' : 'HIGH_RISE'),
       city: body.city,
       address: body.address,
       rera_ref: body.rera_ref,
       cover_image_url:
         body.cover_image_url || '/src/assets/images/hero_skyline_towers_1798364279436.jpg',
       summary: body.summary || '',
+      price_per_sqyd:
+        body.price_per_sqyd && body.price_per_sqyd.trim()
+          ? formatDecimal(parseDecimal(body.price_per_sqyd))
+          : null,
       status: initialStatus,
       submitted_by: req.auth!.user_id,
       approved_by: autoApprove ? req.auth!.user_id : null,
@@ -1834,6 +1865,608 @@ apiRouter.post('/projects/:id/inventory', requireAuth, requirePerm('manage_proje
   } catch (err) {
     if (handleZodError(err, res)) return;
     res.status(500).json({ error: 'Failed to append inventory snapshot.' });
+  }
+});
+
+// ---------- PLOT-BY-PLOT INVENTORY (FOR PLOTTING PROJECTS) ----------
+
+function canUserManageProjectPlots(userId: string, project: Record<string, any>): boolean {
+  const roles = getUserRoles(userId);
+  if (
+    roles.includes('MASTER') ||
+    roles.includes('OPS') ||
+    userHasPermission(userId, 'manage_projects')
+  ) {
+    return true;
+  }
+  if (roles.includes('BUILDER')) {
+    const builderIds = getBuilderIdsForUser(userId);
+    return project.submitted_by === userId || builderIds.includes(project.builder_id);
+  }
+  return false;
+}
+
+apiRouter.get('/plots', attachOptionalAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const isAuthed = Boolean(req.auth);
+  const roles = req.auth ? getUserRoles(req.auth.user_id) : [];
+  const canSeeAll =
+    roles.includes('MASTER') ||
+    roles.includes('OPS') ||
+    (req.auth &&
+      (userHasPermission(req.auth.user_id, 'manage_projects') ||
+        userHasPermission(req.auth.user_id, 'manage_verifications')));
+  const builderIds = req.auth ? getBuilderIdsForUser(req.auth.user_id) : [];
+  const projectFilter = typeof req.query.project_id === 'string' ? req.query.project_id.trim() : '';
+
+  const plottingProjects = db.projects.filter((p) => {
+    if (p.category !== 'PLOTS') return false;
+    if (projectFilter && p.project_id !== projectFilter) return false;
+    if (p.status !== 'ACTIVE') {
+      const isOwnSubmission =
+        Boolean(req.auth) &&
+        (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
+      if (!canSeeAll && !isOwnSubmission) return false;
+    }
+    return true;
+  });
+
+  const allowedProjectIds = new Set(plottingProjects.map((p) => p.project_id));
+  const plots = (db.plot_units || [])
+    .filter((pl) => allowedProjectIds.has(pl.project_id))
+    .sort((a, b) =>
+      String(a.plot_no).localeCompare(String(b.plot_no), undefined, { numeric: true, sensitivity: 'base' })
+    )
+    .map((pl) => ({
+      plot_id: pl.plot_id,
+      project_id: pl.project_id,
+      plot_no: pl.plot_no,
+      size_sqyd: Number(pl.size_sqyd),
+      status: pl.status,
+      updated_at: pl.updated_at || pl.created_at,
+    }));
+
+  const projectsOut = plottingProjects.map((p) => ({
+    project_id: p.project_id,
+    project_name: p.project_name,
+    builder_name: db.builders.find((b) => b.builder_id === p.builder_id)?.brand_name || 'Developer',
+    city: p.city,
+    status: p.status,
+    price_per_sqyd: isAuthed ? (p.price_per_sqyd ?? null) : null,
+    can_manage: req.auth ? canUserManageProjectPlots(req.auth.user_id, p) : false,
+  }));
+
+  res.json({
+    rates_hidden: !isAuthed,
+    projects: projectsOut,
+    plots,
+  });
+});
+
+apiRouter.post('/plots', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        project_id: z.string().min(1),
+        plot_no: z.string().trim().min(1).max(32),
+        size_sqyd: z.coerce.number().positive().max(100000),
+        status: z.enum(['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD']).default('AVAILABLE'),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const project = db.projects.find((p) => p.project_id === body.project_id);
+    if (!project || project.category !== 'PLOTS') {
+      res.status(404).json({ error: 'Plotting project not found.' });
+      return;
+    }
+    if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only manage plots for your own projects.' });
+      return;
+    }
+
+    const exists = (db.plot_units || []).some(
+      (pl) =>
+        pl.project_id === project.project_id &&
+        String(pl.plot_no).toLowerCase() === body.plot_no.toLowerCase()
+    );
+    if (exists) {
+      res.status(409).json({ error: `Plot "${body.plot_no}" already exists in ${project.project_name}.` });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const plotId = crypto.randomUUID();
+    const plot = await appendDoc('plot_units', {
+      _id: plotId,
+      plot_id: plotId,
+      project_id: project.project_id,
+      plot_no: body.plot_no,
+      size_sqyd: Number(body.size_sqyd),
+      status: body.status,
+      created_by: req.auth!.user_id,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+
+    await writeAudit(req.auth!.user_id, 'plot_units', plotId, 'PLOT_ADDED', null, {
+      project_id: project.project_id,
+      plot_no: body.plot_no,
+      size_sqyd: Number(body.size_sqyd),
+      status: body.status,
+    });
+
+    res.status(201).json({ plot });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to add plot.' });
+  }
+});
+
+apiRouter.post('/plots/bulk', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        project_id: z.string().min(1),
+        plots: z
+          .array(
+            z.object({
+              plot_no: z.string().trim().min(1).max(32),
+              size_sqyd: z.coerce.number().positive().max(100000),
+              status: z.enum(['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD']).default('AVAILABLE'),
+            })
+          )
+          .min(1)
+          .max(500),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const project = db.projects.find((p) => p.project_id === body.project_id);
+    if (!project || project.category !== 'PLOTS') {
+      res.status(404).json({ error: 'Plotting project not found.' });
+      return;
+    }
+    if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only upload plots for your own projects.' });
+      return;
+    }
+
+    const existingNos = new Set(
+      (db.plot_units || [])
+        .filter((pl) => pl.project_id === project.project_id)
+        .map((pl) => String(pl.plot_no).toLowerCase())
+    );
+
+    const nowIso = new Date().toISOString();
+    const added: Record<string, any>[] = [];
+    let skipped = 0;
+
+    for (const item of body.plots) {
+      const key = item.plot_no.toLowerCase();
+      if (existingNos.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      existingNos.add(key);
+      const plotId = crypto.randomUUID();
+      const doc = {
+        _id: plotId,
+        plot_id: plotId,
+        project_id: project.project_id,
+        plot_no: item.plot_no,
+        size_sqyd: Number(item.size_sqyd),
+        status: item.status,
+        created_by: req.auth!.user_id,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      await appendDoc('plot_units', doc);
+      added.push(doc);
+    }
+
+    await writeAudit(req.auth!.user_id, 'plot_units', project.project_id, 'PLOTS_BULK_UPLOADED', null, {
+      added_count: added.length,
+      skipped_duplicates: skipped,
+    });
+
+    res.status(201).json({ added_count: added.length, skipped_duplicates: skipped, plots: added });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to upload plots CSV.' });
+  }
+});
+
+apiRouter.patch('/plots/:plotId', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const existing = (db.plot_units || []).find((pl) => pl.plot_id === req.params.plotId);
+    if (!existing) {
+      res.status(404).json({ error: 'Plot not found.' });
+      return;
+    }
+    const project = db.projects.find((p) => p.project_id === existing.project_id);
+    if (!project || !canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only update plots for your own projects.' });
+      return;
+    }
+
+    const body = z
+      .object({
+        status: z.enum(['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD']).optional(),
+        size_sqyd: z.coerce.number().positive().max(100000).optional(),
+      })
+      .parse(req.body);
+
+    const updated = await updateDoc(
+      'plot_units',
+      (pl) => pl.plot_id === existing.plot_id,
+      (pl) => ({
+        ...pl,
+        status: body.status ?? pl.status,
+        size_sqyd: body.size_sqyd !== undefined ? Number(body.size_sqyd) : pl.size_sqyd,
+        updated_at: new Date().toISOString(),
+      })
+    );
+
+    await writeAudit(
+      req.auth!.user_id,
+      'plot_units',
+      existing.plot_id,
+      'PLOT_STATUS_UPDATED',
+      { plot_no: existing.plot_no, status: existing.status },
+      { plot_no: existing.plot_no, status: updated?.status }
+    );
+
+    res.json({ plot: updated });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update plot.' });
+  }
+});
+
+apiRouter.delete('/plots/:plotId', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const existing = (db.plot_units || []).find((pl) => pl.plot_id === req.params.plotId);
+    if (!existing) {
+      res.status(404).json({ error: 'Plot not found.' });
+      return;
+    }
+    const project = db.projects.find((p) => p.project_id === existing.project_id);
+    if (!project || !canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only delete plots for your own projects.' });
+      return;
+    }
+
+    await removeDoc('plot_units', (pl) => pl.plot_id === existing.plot_id);
+    await writeAudit(req.auth!.user_id, 'plot_units', existing.plot_id, 'PLOT_DELETED', {
+      project_id: existing.project_id,
+      plot_no: existing.plot_no,
+      size_sqyd: existing.size_sqyd,
+    }, null);
+
+    res.json({ deleted: true, plot_id: existing.plot_id });
+  } catch {
+    res.status(500).json({ error: 'Failed to delete plot.' });
+  }
+});
+
+// ---------- TOWER / UNIT INVENTORY (FOR HIGH-RISE & LOW-RISE PROJECTS) ----------
+
+function resolveProjectBuildType(project: Record<string, any>): string {
+  if (project.build_type) return String(project.build_type);
+  if (project.category === 'PLOTS') return 'PLOTS';
+  if (project.category === 'VILLAS') return 'LOW_RISE';
+  return 'HIGH_RISE';
+}
+
+apiRouter.get('/tower-units', attachOptionalAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const isAuthed = Boolean(req.auth);
+  const roles = req.auth ? getUserRoles(req.auth.user_id) : [];
+  const canSeeAll =
+    roles.includes('MASTER') ||
+    roles.includes('OPS') ||
+    (req.auth &&
+      (userHasPermission(req.auth.user_id, 'manage_projects') ||
+        userHasPermission(req.auth.user_id, 'manage_verifications')));
+  const builderIds = req.auth ? getBuilderIdsForUser(req.auth.user_id) : [];
+  const projectFilter = typeof req.query.project_id === 'string' ? req.query.project_id.trim() : '';
+
+  const nonPlotProjects = db.projects.filter((p) => {
+    if (p.category === 'PLOTS') return false;
+    if (projectFilter && p.project_id !== projectFilter) return false;
+    if (p.status !== 'ACTIVE') {
+      const isOwnSubmission =
+        Boolean(req.auth) &&
+        (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
+      if (!canSeeAll && !isOwnSubmission) return false;
+    }
+    return true;
+  });
+
+  const allowedProjectIds = new Set(nonPlotProjects.map((p) => p.project_id));
+  const units = (db.tower_units || [])
+    .filter((tu) => allowedProjectIds.has(tu.project_id))
+    .sort((a, b) => {
+      const phaseCmp = String(a.phase).localeCompare(String(b.phase), undefined, { numeric: true, sensitivity: 'base' });
+      if (phaseCmp !== 0) return phaseCmp;
+      const towerCmp = String(a.tower).localeCompare(String(b.tower), undefined, { numeric: true, sensitivity: 'base' });
+      if (towerCmp !== 0) return towerCmp;
+      return String(a.unit_no).localeCompare(String(b.unit_no), undefined, { numeric: true, sensitivity: 'base' });
+    })
+    .map((tu) => ({
+      unit_id: tu.unit_id,
+      project_id: tu.project_id,
+      phase: tu.phase,
+      tower: tu.tower,
+      unit_no: tu.unit_no,
+      selling_price: isAuthed ? String(tu.selling_price) : null,
+      area_sqft: tu.area_sqft || '',
+      status: tu.status,
+      updated_at: tu.updated_at || tu.created_at,
+    }));
+
+  const projectsOut = nonPlotProjects.map((p) => ({
+    project_id: p.project_id,
+    project_name: p.project_name,
+    builder_name: db.builders.find((b) => b.builder_id === p.builder_id)?.brand_name || 'Developer',
+    city: p.city,
+    category: p.category,
+    build_type: resolveProjectBuildType(p),
+    status: p.status,
+    can_manage: req.auth ? canUserManageProjectPlots(req.auth.user_id, p) : false,
+  }));
+
+  res.json({
+    rates_hidden: !isAuthed,
+    projects: projectsOut,
+    units,
+  });
+});
+
+apiRouter.post('/tower-units', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        project_id: z.string().min(1),
+        phase: z.string().trim().min(1).max(60),
+        tower: z.string().trim().min(1).max(60),
+        unit_no: z.string().trim().min(1).max(40),
+        selling_price: decimalString,
+        area_sqft: z.string().trim().max(40).optional().default(''),
+        status: z.enum(['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD']).default('AVAILABLE'),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const project = db.projects.find((p) => p.project_id === body.project_id);
+    if (!project || project.category === 'PLOTS') {
+      res.status(404).json({ error: 'High-rise or low-rise project not found.' });
+      return;
+    }
+    if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only manage inventory for your own projects.' });
+      return;
+    }
+
+    const exists = (db.tower_units || []).some(
+      (tu) =>
+        tu.project_id === project.project_id &&
+        String(tu.phase).toLowerCase() === body.phase.toLowerCase() &&
+        String(tu.tower).toLowerCase() === body.tower.toLowerCase() &&
+        String(tu.unit_no).toLowerCase() === body.unit_no.toLowerCase()
+    );
+    if (exists) {
+      res.status(409).json({
+        error: `Unit "${body.unit_no}" already exists in ${body.phase} · ${body.tower} of ${project.project_name}.`,
+      });
+      return;
+    }
+
+    const formattedPrice = formatDecimal(parseDecimal(body.selling_price));
+    const nowIso = new Date().toISOString();
+    const unitId = crypto.randomUUID();
+    const unit = await appendDoc('tower_units', {
+      _id: unitId,
+      unit_id: unitId,
+      project_id: project.project_id,
+      phase: body.phase,
+      tower: body.tower,
+      unit_no: body.unit_no,
+      selling_price: formattedPrice,
+      area_sqft: body.area_sqft || '',
+      status: body.status,
+      created_by: req.auth!.user_id,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+
+    await writeAudit(req.auth!.user_id, 'tower_units', unitId, 'TOWER_UNIT_ADDED', null, {
+      project_id: project.project_id,
+      phase: body.phase,
+      tower: body.tower,
+      unit_no: body.unit_no,
+      selling_price: formattedPrice,
+      status: body.status,
+    });
+
+    res.status(201).json({ unit });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to add unit.' });
+  }
+});
+
+apiRouter.post('/tower-units/bulk', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        project_id: z.string().min(1),
+        units: z
+          .array(
+            z.object({
+              phase: z.string().trim().min(1).max(60),
+              tower: z.string().trim().min(1).max(60),
+              unit_no: z.string().trim().min(1).max(40),
+              selling_price: decimalString,
+              area_sqft: z.string().trim().max(40).optional().default(''),
+              status: z.enum(['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD']).default('AVAILABLE'),
+            })
+          )
+          .min(1)
+          .max(500),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const project = db.projects.find((p) => p.project_id === body.project_id);
+    if (!project || project.category === 'PLOTS') {
+      res.status(404).json({ error: 'High-rise or low-rise project not found.' });
+      return;
+    }
+    if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only upload units for your own projects.' });
+      return;
+    }
+
+    const existingKeys = new Set(
+      (db.tower_units || [])
+        .filter((tu) => tu.project_id === project.project_id)
+        .map((tu) =>
+          `${String(tu.phase).toLowerCase()}::${String(tu.tower).toLowerCase()}::${String(tu.unit_no).toLowerCase()}`
+        )
+    );
+
+    const nowIso = new Date().toISOString();
+    const added: Record<string, any>[] = [];
+    let skipped = 0;
+
+    for (const item of body.units) {
+      const key = `${item.phase.toLowerCase()}::${item.tower.toLowerCase()}::${item.unit_no.toLowerCase()}`;
+      if (existingKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      existingKeys.add(key);
+      const unitId = crypto.randomUUID();
+      const doc = {
+        _id: unitId,
+        unit_id: unitId,
+        project_id: project.project_id,
+        phase: item.phase,
+        tower: item.tower,
+        unit_no: item.unit_no,
+        selling_price: formatDecimal(parseDecimal(item.selling_price)),
+        area_sqft: item.area_sqft || '',
+        status: item.status,
+        created_by: req.auth!.user_id,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      await appendDoc('tower_units', doc);
+      added.push(doc);
+    }
+
+    await writeAudit(req.auth!.user_id, 'tower_units', project.project_id, 'TOWER_UNITS_BULK_UPLOADED', null, {
+      added_count: added.length,
+      skipped_duplicates: skipped,
+    });
+
+    res.status(201).json({ added_count: added.length, skipped_duplicates: skipped, units: added });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to upload units CSV.' });
+  }
+});
+
+apiRouter.patch('/tower-units/:unitId', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const existing = (db.tower_units || []).find((tu) => tu.unit_id === req.params.unitId);
+    if (!existing) {
+      res.status(404).json({ error: 'Unit not found.' });
+      return;
+    }
+    const project = db.projects.find((p) => p.project_id === existing.project_id);
+    if (!project || !canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only update units for your own projects.' });
+      return;
+    }
+
+    const body = z
+      .object({
+        status: z.enum(['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD']).optional(),
+        selling_price: decimalString.optional(),
+        phase: z.string().trim().min(1).max(60).optional(),
+        tower: z.string().trim().min(1).max(60).optional(),
+        area_sqft: z.string().trim().max(40).optional(),
+      })
+      .parse(req.body);
+
+    const updated = await updateDoc(
+      'tower_units',
+      (tu) => tu.unit_id === existing.unit_id,
+      (tu) => ({
+        ...tu,
+        status: body.status ?? tu.status,
+        selling_price: body.selling_price !== undefined ? formatDecimal(parseDecimal(body.selling_price)) : tu.selling_price,
+        phase: body.phase ?? tu.phase,
+        tower: body.tower ?? tu.tower,
+        area_sqft: body.area_sqft !== undefined ? body.area_sqft : tu.area_sqft,
+        updated_at: new Date().toISOString(),
+      })
+    );
+
+    await writeAudit(
+      req.auth!.user_id,
+      'tower_units',
+      existing.unit_id,
+      'TOWER_UNIT_UPDATED',
+      { unit_no: existing.unit_no, tower: existing.tower, status: existing.status, selling_price: existing.selling_price },
+      { unit_no: existing.unit_no, tower: updated?.tower, status: updated?.status, selling_price: updated?.selling_price }
+    );
+
+    res.json({ unit: updated });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update unit.' });
+  }
+});
+
+apiRouter.delete('/tower-units/:unitId', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const existing = (db.tower_units || []).find((tu) => tu.unit_id === req.params.unitId);
+    if (!existing) {
+      res.status(404).json({ error: 'Unit not found.' });
+      return;
+    }
+    const project = db.projects.find((p) => p.project_id === existing.project_id);
+    if (!project || !canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only delete units for your own projects.' });
+      return;
+    }
+
+    await removeDoc('tower_units', (tu) => tu.unit_id === existing.unit_id);
+    await writeAudit(
+      req.auth!.user_id,
+      'tower_units',
+      existing.unit_id,
+      'TOWER_UNIT_DELETED',
+      {
+        project_id: existing.project_id,
+        phase: existing.phase,
+        tower: existing.tower,
+        unit_no: existing.unit_no,
+      },
+      null
+    );
+
+    res.json({ deleted: true, unit_id: existing.unit_id });
+  } catch {
+    res.status(500).json({ error: 'Failed to delete unit.' });
   }
 });
 
@@ -3071,6 +3704,180 @@ apiRouter.get('/admin/overview', requireAuth, (req: AuthedRequest, res) => {
             actor_name: db.users.find((u) => u.user_id === a.actor_user_id)?.full_name || 'Platform Master',
           }))
       : [],
+  });
+});
+
+function canAccessAdminBuilders(userId: string): boolean {
+  const roles = getUserRoles(userId);
+  return (
+    roles.includes('MASTER') ||
+    roles.some((r) => r === 'OPS' || r === 'FINANCE') ||
+    userHasPermission(userId, 'manage_projects') ||
+    userHasPermission(userId, 'manage_verifications') ||
+    userHasPermission(userId, 'manage_leads') ||
+    userHasPermission(userId, 'manage_bookings') ||
+    userHasPermission(userId, 'manage_tickets') ||
+    userHasPermission(userId, 'view_audit')
+  );
+}
+
+function computeInventoryStats(statuses: string[]) {
+  let available = 0;
+  let requested = 0;
+  let booked = 0;
+  let sold = 0;
+  for (const st of statuses) {
+    if (st === 'AVAILABLE') available += 1;
+    else if (st === 'REQUESTED') requested += 1;
+    else if (st === 'BOOKED') booked += 1;
+    else if (st === 'SOLD') sold += 1;
+  }
+  return {
+    total: statuses.length,
+    available,
+    requested,
+    booked,
+    sold,
+  };
+}
+
+function buildBuilderSummary(builder: Record<string, any>) {
+  const db = getDb();
+  const builderProjects = db.projects.filter((p) => p.builder_id === builder.builder_id);
+  const projectIds = new Set(builderProjects.map((p) => p.project_id));
+  const plotStatuses = (db.plot_units || [])
+    .filter((pl) => projectIds.has(pl.project_id))
+    .map((pl) => String(pl.status));
+  const unitStatuses = (db.tower_units || [])
+    .filter((tu) => projectIds.has(tu.project_id))
+    .map((tu) => String(tu.status));
+
+  return {
+    builder_id: builder.builder_id,
+    legal_name: builder.legal_name,
+    brand_name: builder.brand_name,
+    city: builder.city,
+    registration_ref: builder.registration_ref,
+    authorised_contact: builder.authorised_contact,
+    contact_email: builder.contact_email,
+    verification_status: builder.verification_status,
+    created_at: builder.created_at,
+    project_count: builderProjects.length,
+    active_project_count: builderProjects.filter((p) => p.status === 'ACTIVE').length,
+    pending_project_count: builderProjects.filter((p) => p.status === 'PENDING_APPROVAL').length,
+    stats: computeInventoryStats([...plotStatuses, ...unitStatuses]),
+  };
+}
+
+apiRouter.get('/admin/builders', requireAuth, (req: AuthedRequest, res) => {
+  if (!canAccessAdminBuilders(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to view builders.' });
+    return;
+  }
+  const db = getDb();
+  const builders = db.builders
+    .map((b) => buildBuilderSummary(b))
+    .sort((a, b) => a.brand_name.localeCompare(b.brand_name));
+  res.json({ builders });
+});
+
+apiRouter.get('/admin/builders/:builderId', requireAuth, (req: AuthedRequest, res) => {
+  if (!canAccessAdminBuilders(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to view builder details.' });
+    return;
+  }
+  const db = getDb();
+  const builder = db.builders.find((b) => b.builder_id === req.params.builderId);
+  if (!builder) {
+    res.status(404).json({ error: 'Builder not found.' });
+    return;
+  }
+
+  const builderProjects = db.projects.filter((p) => p.builder_id === builder.builder_id);
+  const items: Array<Record<string, any>> = [];
+  const projectsOut = builderProjects.map((p) => {
+    const buildType = resolveProjectBuildType(p);
+    if (p.category === 'PLOTS') {
+      const plots = (db.plot_units || [])
+        .filter((pl) => pl.project_id === p.project_id)
+        .sort((a, b) =>
+          String(a.plot_no).localeCompare(String(b.plot_no), undefined, { numeric: true, sensitivity: 'base' })
+        );
+      for (const pl of plots) {
+        items.push({
+          inventory_kind: 'PLOT',
+          item_id: pl.plot_id,
+          project_id: p.project_id,
+          project_name: p.project_name,
+          category: p.category,
+          build_type: buildType,
+          phase: null,
+          tower: null,
+          label: `Plot ${pl.plot_no}`,
+          size_text: `${Number(pl.size_sqyd)} sq yd`,
+          price: p.price_per_sqyd ? String(p.price_per_sqyd) : null,
+          price_suffix: '/ sq yd',
+          status: pl.status,
+          updated_at: pl.updated_at || pl.created_at,
+        });
+      }
+      return {
+        project_id: p.project_id,
+        project_name: p.project_name,
+        category: p.category,
+        build_type: buildType,
+        city: p.city,
+        rera_ref: p.rera_ref,
+        status: p.status,
+        price_per_sqyd: p.price_per_sqyd ? String(p.price_per_sqyd) : null,
+        stats: computeInventoryStats(plots.map((pl) => String(pl.status))),
+      };
+    }
+
+    const units = (db.tower_units || [])
+      .filter((tu) => tu.project_id === p.project_id)
+      .sort((a, b) => {
+        const phaseCmp = String(a.phase).localeCompare(String(b.phase), undefined, { numeric: true, sensitivity: 'base' });
+        if (phaseCmp !== 0) return phaseCmp;
+        const towerCmp = String(a.tower).localeCompare(String(b.tower), undefined, { numeric: true, sensitivity: 'base' });
+        if (towerCmp !== 0) return towerCmp;
+        return String(a.unit_no).localeCompare(String(b.unit_no), undefined, { numeric: true, sensitivity: 'base' });
+      });
+    for (const tu of units) {
+      items.push({
+        inventory_kind: 'UNIT',
+        item_id: tu.unit_id,
+        project_id: p.project_id,
+        project_name: p.project_name,
+        category: p.category,
+        build_type: buildType,
+        phase: tu.phase,
+        tower: tu.tower,
+        label: tu.unit_no,
+        size_text: tu.area_sqft || '—',
+        price: tu.selling_price ? String(tu.selling_price) : null,
+        price_suffix: '',
+        status: tu.status,
+        updated_at: tu.updated_at || tu.created_at,
+      });
+    }
+    return {
+      project_id: p.project_id,
+      project_name: p.project_name,
+      category: p.category,
+      build_type: buildType,
+      city: p.city,
+      rera_ref: p.rera_ref,
+      status: p.status,
+      price_per_sqyd: null,
+      stats: computeInventoryStats(units.map((tu) => String(tu.status))),
+    };
+  });
+
+  res.json({
+    builder: buildBuilderSummary(builder),
+    projects: projectsOut,
+    items,
   });
 });
 

@@ -212,11 +212,13 @@ export interface ProjectCard {
   builder_verification: string;
   project_name: string;
   category: 'RESIDENTIAL' | 'COMMERCIAL' | 'PLOTS' | 'VILLAS';
+  build_type?: 'HIGH_RISE' | 'LOW_RISE' | 'PLOTS' | 'COMMERCIAL' | 'VILLAS' | null;
   city: string;
   address: string;
   rera_ref: string;
   cover_image_url: string;
   summary: string;
+  price_per_sqyd?: string | null;
   status: string;
   approval_note?: string;
   rates_hidden?: boolean;
@@ -229,6 +231,125 @@ export interface ProjectCard {
   total_doc_count: number;
   media_count: number;
   lead_count: number;
+  plot_count?: number;
+  available_plot_count?: number;
+  tower_unit_count?: number;
+  available_tower_unit_count?: number;
+}
+
+export type PlotStatus = 'AVAILABLE' | 'REQUESTED' | 'BOOKED' | 'SOLD';
+
+export interface PlotUnit {
+  plot_id: string;
+  project_id: string;
+  plot_no: string;
+  size_sqyd: number;
+  status: PlotStatus;
+  updated_at: string;
+}
+
+export interface PlotProjectSummary {
+  project_id: string;
+  project_name: string;
+  builder_name: string;
+  city: string;
+  status: string;
+  price_per_sqyd: string | null;
+  can_manage: boolean;
+}
+
+export interface PlotsResponse {
+  rates_hidden: boolean;
+  projects: PlotProjectSummary[];
+  plots: PlotUnit[];
+}
+
+export interface TowerUnit {
+  unit_id: string;
+  project_id: string;
+  phase: string;
+  tower: string;
+  unit_no: string;
+  selling_price: string | null;
+  area_sqft: string;
+  status: PlotStatus;
+  updated_at: string;
+}
+
+export interface TowerProjectSummary {
+  project_id: string;
+  project_name: string;
+  builder_name: string;
+  city: string;
+  category: string;
+  build_type: string;
+  status: string;
+  can_manage: boolean;
+}
+
+export interface TowerUnitsResponse {
+  rates_hidden: boolean;
+  projects: TowerProjectSummary[];
+  units: TowerUnit[];
+}
+
+export interface InventoryStats {
+  total: number;
+  available: number;
+  requested: number;
+  booked: number;
+  sold: number;
+}
+
+export interface AdminBuilderListItem {
+  builder_id: string;
+  legal_name: string;
+  brand_name: string;
+  city: string;
+  registration_ref: string;
+  authorised_contact: string;
+  contact_email: string;
+  verification_status: string;
+  created_at: string;
+  project_count: number;
+  active_project_count: number;
+  pending_project_count: number;
+  stats: InventoryStats;
+}
+
+export interface AdminBuilderProjectItem {
+  project_id: string;
+  project_name: string;
+  category: string;
+  build_type: string;
+  city: string;
+  rera_ref: string;
+  status: string;
+  price_per_sqyd: string | null;
+  stats: InventoryStats;
+}
+
+export interface AdminBuilderInventoryRow {
+  inventory_kind: 'PLOT' | 'UNIT';
+  item_id: string;
+  project_id: string;
+  project_name: string;
+  category: string;
+  build_type: string;
+  phase: string | null;
+  tower: string | null;
+  label: string;
+  size_text: string;
+  price: string | null;
+  price_suffix: string;
+  status: PlotStatus;
+  updated_at: string;
+}
+
+export interface AdminBuilderDetailResponse {
+  builder: AdminBuilderListItem;
+  projects: AdminBuilderProjectItem[];
+  items: AdminBuilderInventoryRow[];
 }
 
 export interface ProjectDetailResponse {

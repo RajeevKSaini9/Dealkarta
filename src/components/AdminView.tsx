@@ -12,6 +12,7 @@ import {
   type TierProgram,
   type TierRewardType,
 } from '../types';
+import { AdminBuildersView } from './AdminBuildersView';
 import { PolicyDocumentBody } from './PolicyModal';
 
 interface AdminViewProps {
@@ -53,9 +54,10 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
   const canViewAudit = hasUserPerm(user, 'view_audit', 'OPS', 'FINANCE');
 
   const [data, setData] = useState<AdminData | null>(null);
-  const [subTab, setSubTab] = useState<'master' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit'>(
-    isMaster ? 'master' : canManagePolicies ? 'policies' : 'queues'
+  const [subTab, setSubTab] = useState<'master' | 'builders' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit'>(
+    isMaster ? 'master' : canManagePolicies ? 'policies' : 'builders'
   );
+  const [selectedBuilderId, setSelectedBuilderId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -536,8 +538,14 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
   const pendingApprovalCount = (data?.pending_projects || []).filter(
     (p) => p.status === 'PENDING_APPROVAL'
   ).length;
-  const tabs: Array<['master' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit', string]> = [];
+  const tabs: Array<['master' | 'builders' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit', string]> = [];
   if (isMaster) tabs.push(['master', 'Master Controls']);
+  if (data || isMaster) {
+    tabs.push([
+      'builders',
+      data ? `Builders (${data.builders.length})` : 'Builders',
+    ]);
+  }
   if (canManagePolicies) tabs.push(['policies', 'Policies']);
   if (data) {
     tabs.push([
@@ -597,6 +605,18 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
           </button>
         ))}
       </div>
+
+      {subTab === 'builders' && (
+        <AdminBuildersView
+          user={user}
+          initialBuilderId={selectedBuilderId}
+          onClearInitialBuilder={() => setSelectedBuilderId(null)}
+          onDataChanged={() => {
+            loadAdmin();
+            onDataChanged();
+          }}
+        />
+      )}
 
       {subTab === 'master' && isMaster && (
         <div className="space-y-6">
@@ -1143,7 +1163,16 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
                 <li key={b.builder_id} className="space-y-2 py-3">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <p className="font-medium text-slate-900">{b.brand_name}</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedBuilderId(b.builder_id);
+                          setSubTab('builders');
+                        }}
+                        className="text-left font-medium text-slate-900 hover:text-[#0F766E] hover:underline"
+                      >
+                        {b.brand_name}
+                      </button>
                       <p className="font-mono text-[11px] text-slate-500">{b.city} · {b.registration_ref}</p>
                     </div>
                     <span className={`font-medium ${b.verification_status === 'VERIFIED' ? 'text-emerald-700' : 'text-amber-700'}`}>

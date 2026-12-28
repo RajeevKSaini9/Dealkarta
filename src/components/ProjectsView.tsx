@@ -2,6 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowLeft, Building2, Lock, Plus, Search } from 'lucide-react';
 import { apiFetch, formatDate, formatINRCompact, formatRate, hasUserPerm, humanize } from '../lib/api';
 import type { AuthUser, ProjectCard, ProjectDetailResponse } from '../types';
+import { PlotInventoryView } from './PlotInventoryView';
+import { TowerInventoryView } from './TowerInventoryView';
 
 interface ProjectsViewProps {
   user: AuthUser | null;
@@ -39,12 +41,14 @@ export function ProjectsView({
   const [pName, setPName] = useState('');
   const [pBuilder, setPBuilder] = useState('');
   const [pCategory, setPCategory] = useState<'RESIDENTIAL' | 'COMMERCIAL' | 'PLOTS' | 'VILLAS'>('RESIDENTIAL');
+  const [pBuildType, setPBuildType] = useState<'HIGH_RISE' | 'LOW_RISE'>('HIGH_RISE');
   const [pCity, setPCity] = useState('');
   const [pAddress, setPAddress] = useState('');
   const [pRera, setPRera] = useState('');
   const [pRoute, setPRoute] = useState<'PLATFORM_MEDIATED' | 'DIRECT_BUILDER'>('PLATFORM_MEDIATED');
   const [pRateType, setPRateType] = useState<'PERCENTAGE' | 'FIXED' | 'PER_SQYD' | 'PER_UNIT'>('PERCENTAGE');
   const [pRateVal, setPRateVal] = useState('3.25');
+  const [pPriceSqyd, setPPriceSqyd] = useState('');
 
   // Snapshot form
   const [sUnitType, setSUnitType] = useState('3 BHK Residence');
@@ -124,12 +128,14 @@ export function ProjectsView({
           builder_id: pBuilder,
           project_name: pName,
           category: pCategory,
+          build_type: pCategory === 'PLOTS' ? 'PLOTS' : pBuildType,
           city: pCity,
           address: pAddress,
           rera_ref: pRera,
           route: pRoute,
           rate_type: pRateType,
           rate_value: pRateVal,
+          price_per_sqyd: pCategory === 'PLOTS' && pPriceSqyd.trim() ? pPriceSqyd.trim() : undefined,
         }),
       });
       setShowNewProject(false);
@@ -137,6 +143,7 @@ export function ProjectsView({
       setPCity('');
       setPAddress('');
       setPRera('');
+      setPPriceSqyd('');
       setNotice(
         res.pending_approval
           ? 'Project submitted for review. It will go live after Master/Admin approval.'
@@ -516,6 +523,29 @@ export function ProjectsView({
             </ul>
           </div>
         </div>
+
+        {/* Plot-by-plot or High-Rise/Low-Rise unit inventory grid */}
+        {p.category === 'PLOTS' ? (
+          <PlotInventoryView
+            user={user}
+            fixedProjectId={p.project_id}
+            onOpenAuth={onOpenAuth}
+            onDataChanged={() => {
+              loadDetail(p.project_id);
+              onDataChanged();
+            }}
+          />
+        ) : (
+          <TowerInventoryView
+            user={user}
+            fixedProjectId={p.project_id}
+            onOpenAuth={onOpenAuth}
+            onDataChanged={() => {
+              loadDetail(p.project_id);
+              onDataChanged();
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -600,6 +630,23 @@ export function ProjectsView({
               <option value="PER_UNIT">Per Unit</option>
             </select>
             <input required value={pRateVal} onChange={(e) => setPRateVal(e.target.value)} placeholder="Rate Value" className="rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs" />
+            {pCategory === 'PLOTS' ? (
+              <input
+                value={pPriceSqyd}
+                onChange={(e) => setPPriceSqyd(e.target.value)}
+                placeholder="Plot Price / sq yd (₹, e.g. 14000)"
+                className="rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
+              />
+            ) : (
+              <select
+                value={pBuildType}
+                onChange={(e) => setPBuildType(e.target.value as 'HIGH_RISE' | 'LOW_RISE')}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              >
+                <option value="HIGH_RISE">High-Rise (Towers)</option>
+                <option value="LOW_RISE">Low-Rise (Floors / Villas)</option>
+              </select>
+            )}
           </div>
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setShowNewProject(false)} className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700">Cancel</button>
@@ -628,7 +675,7 @@ export function ProjectsView({
           ))}
         </select>
         <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-          {['ALL', 'RESIDENTIAL', 'COMMERCIAL', 'VILLAS'].map((cat) => (
+          {['ALL', 'RESIDENTIAL', 'COMMERCIAL', 'VILLAS', 'PLOTS'].map((cat) => (
             <button
               key={cat}
               type="button"
@@ -738,7 +785,11 @@ export function ProjectsView({
                     <div className="text-right">
                       <dt className="text-slate-500">Latest Snapshot</dt>
                       <dd className={`font-mono font-medium tabular-nums ${stale ? 'text-amber-700' : 'text-emerald-700'}`}>
-                        {p.latest_inventory
+                        {p.category === 'PLOTS' && (p.plot_count || 0) > 0
+                          ? `${p.available_plot_count || 0} / ${p.plot_count} plots`
+                          : p.category !== 'PLOTS' && (p.tower_unit_count || 0) > 0
+                          ? `${p.available_tower_unit_count || 0} / ${p.tower_unit_count} units`
+                          : p.latest_inventory
                           ? `${p.latest_inventory.available_units} units${stale ? ' · stale' : ''}`
                           : 'Pending'}
                       </dd>
