@@ -20,6 +20,7 @@ interface LeaderboardResponse {
   month: string;
   tier_program_enabled?: boolean;
   rates_hidden?: boolean;
+  available_regions?: string[];
   rows: LeaderboardRow[];
 }
 
@@ -134,12 +135,16 @@ export function LeaderboardView({
   onNavigate: (tab: string) => void;
 }) {
   const [region, setRegion] = useState('');
+  const [regions, setRegions] = useState<string[]>([]);
   const [tiersData, setTiersData] = useState<TiersResponse | null>(null);
 
   useEffect(() => {
     apiFetch<TiersResponse>('/api/tiers')
       .then(setTiersData)
       .catch(() => setTiersData(null));
+    apiFetch<LeaderboardResponse>('/api/leaderboard')
+      .then((res) => setRegions(res.available_regions || []))
+      .catch(() => setRegions([]));
   }, [isAuthed]);
 
   return (
@@ -155,15 +160,7 @@ export function LeaderboardView({
       </div>
 
       <div className="flex flex-wrap gap-2">
-        {(
-          [
-            ['', 'All markets'],
-            ['NCR', 'NCR'],
-            ['Gujarat', 'Gujarat'],
-            ['Maharashtra', 'Maharashtra'],
-            ['Karnataka', 'Karnataka'],
-          ] as const
-        ).map(([val, label]) => (
+        {[['', 'All markets'], ...regions.map((r) => [r, r])].map(([val, label]) => (
           <button
             key={label}
             type="button"

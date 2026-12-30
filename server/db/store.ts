@@ -39,6 +39,7 @@ const MODEL_MAP: Record<keyof DbState, any> = {
   duplicate_cases: Models.DuplicateCase,
   site_visits: Models.SiteVisit,
   bookings: Models.Booking,
+  booking_consent_requests: Models.BookingConsentRequest,
   booking_milestones: Models.BookingMilestone,
   commission_records: Models.CommissionRecord,
   builder_commission_statements: Models.BuilderStatement,
@@ -51,6 +52,9 @@ const MODEL_MAP: Record<keyof DbState, any> = {
   notifications: Models.Notification,
   audit_logs: Models.AuditLog,
   platform_settings: Models.PlatformSetting,
+  registration_otps: Models.RegistrationOtp,
+  builder_managers: Models.BuilderManager,
+  project_change_requests: Models.ProjectChangeRequest,
 };
 
 function normalizeDoc(doc: any): any {
@@ -102,6 +106,46 @@ function loadLocal(): DbState | null {
   }
 }
 
+async function reconcilePendingBuilders(): Promise<void> {
+  const dirty = new Set<keyof DbState>();
+  const pendingBuilderIds = new Set(
+    state.builders
+      .filter((b) => b.verification_status !== 'VERIFIED')
+      .map((b) => b.builder_id)
+  );
+  if (pendingBuilderIds.size === 0) return;
+
+  const affectedProjectIds = new Set<string>();
+  for (const proj of state.projects) {
+    if (pendingBuilderIds.has(proj.builder_id) && !proj.approved_by) {
+      if (proj.status === 'ACTIVE') {
+        proj.status = 'PENDING_APPROVAL';
+        dirty.add('projects');
+      }
+      affectedProjectIds.add(proj.project_id);
+    }
+  }
+
+  if (affectedProjectIds.size > 0) {
+    for (const tu of state.tower_units || []) {
+      if (affectedProjectIds.has(tu.project_id) && tu.status !== 'AVAILABLE') {
+        tu.status = 'AVAILABLE';
+        dirty.add('tower_units');
+      }
+    }
+    for (const pl of state.plot_units || []) {
+      if (affectedProjectIds.has(pl.project_id) && pl.status !== 'AVAILABLE') {
+        pl.status = 'AVAILABLE';
+        dirty.add('plot_units');
+      }
+    }
+  }
+
+  if (dirty.size > 0) {
+    await saveCollections(...Array.from(dirty));
+  }
+}
+
 export async function initStore(): Promise<PersistenceMode> {
   if (env.mongodbUri) {
     try {
@@ -114,6 +158,7 @@ export async function initStore(): Promise<PersistenceMode> {
       } else {
         await hydrateFromMongo();
       }
+      await reconcilePendingBuilders();
       return activeMode;
     } catch (err) {
       console.warn(
@@ -131,6 +176,7 @@ export async function initStore(): Promise<PersistenceMode> {
     state = buildSeedState();
     writeLocalAtomic(state);
   }
+  await reconcilePendingBuilders();
   return activeMode;
 }
 

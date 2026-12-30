@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Building2, ChevronRight, Mail, MapPin, Search, User } from 'lucide-react';
+import { ArrowLeft, Building2, ChevronRight, Mail, MapPin, Phone, Search, User, UserCheck } from 'lucide-react';
 import { apiFetch, formatDate, formatINR, hasUserPerm, humanize } from '../lib/api';
 import type {
   AdminBuilderDetailResponse,
@@ -220,6 +220,58 @@ export function AdminBuildersView({
             Reg Ref: {builder.registration_ref} · {builder.project_count} project(s) ({builder.active_project_count} live
             {builder.pending_project_count > 0 ? `, ${builder.pending_project_count} pending` : ''})
           </p>
+        </div>
+
+        {/* Assigned Managers Card */}
+        <div className="rounded-2xl border border-slate-200 bg-white p-5">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+            <UserCheck className="h-4 w-4 text-[#0F766E]" />
+            <span>Assigned Managers ({(detail.managers || []).length})</span>
+          </h3>
+          {(detail.managers || []).length === 0 ? (
+            <p className="mt-2 text-xs text-slate-500">
+              This builder has not assigned any managers yet. Once assigned in the Builder Portal, they will assist partners and clients with presentations and bookings.
+            </p>
+          ) : (
+            <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              {(detail.managers || []).map((m) => (
+                <div
+                  key={m.manager_id}
+                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-bold text-[#0F172A]">{m.full_name}</p>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                        m.is_active
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {m.is_active ? 'Active' : 'Inactive'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600">{m.designation}</p>
+                  <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-700">
+                    <span className="inline-flex items-center gap-1 font-mono">
+                      <Phone className="h-3 w-3 text-[#0F766E]" />
+                      {m.mobile}
+                    </span>
+                    <span className="inline-flex items-center gap-1 font-mono">
+                      <Mail className="h-3 w-3 text-[#0F766E]" />
+                      {m.email}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Projects:{' '}
+                    {m.project_ids.length === 0
+                      ? 'All Projects'
+                      : m.project_names.join(', ') || `${m.project_ids.length} project(s)`}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Clickable Overall / Scoped Stats */}

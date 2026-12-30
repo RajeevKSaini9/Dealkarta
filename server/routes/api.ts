@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { env } from '../config/env.js';
@@ -20,9 +22,13 @@ import {
   calculateCommissionSnapshot,
   compareDec,
   formatDecimal,
+  mulDec,
   parseDecimal,
+  pctOf,
+  subDec,
   sumDec,
 } from '../utils/money.js';
+import { isSmtpConfigured, sendBookingConsentEmail, sendSignupOtpEmail } from '../utils/mailer.js';
 import {
   ALL_PERMISSIONS,
   attachOptionalAuth,
@@ -46,6 +52,66 @@ export const apiRouter = Router();
 
 const PUBLIC_CONTACT_EMAIL = 'info@dealkarta.com';
 const MASTER_LOGIN_EMAIL = 'dealkartaofficial@gmail.com';
+const UPLOADS_DIR = path.resolve(process.cwd(), 'server', 'uploads');
+const KYC_UPLOADS_DIR = path.resolve(UPLOADS_DIR, 'kyc');
+const PAYMENT_UPLOADS_DIR = path.resolve(UPLOADS_DIR, 'payments');
+
+const ALLOWED_UPLOAD_MIMES: Record<string, { ext: string; maxBytes: number; kind: 'PHOTO' | 'BROCHURE' }> = {
+  'image/jpeg': { ext: '.jpg', maxBytes: 8 * 1024 * 1024, kind: 'PHOTO' },
+  'image/png': { ext: '.png', maxBytes: 8 * 1024 * 1024, kind: 'PHOTO' },
+  'image/webp': { ext: '.webp', maxBytes: 8 * 1024 * 1024, kind: 'PHOTO' },
+  'application/pdf': { ext: '.pdf', maxBytes: 10 * 1024 * 1024, kind: 'BROCHURE' },
+};
+
+const EXT_TO_MIME: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+};
+
+function hasValidMagicBytes(buf: Buffer, mimeType: string): boolean {
+  if (mimeType === 'image/jpeg') {
+    return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buf.length >= 12 &&
+      buf.toString('ascii', 0, 4) === 'RIFF' &&
+      buf.toString('ascii', 8, 12) === 'WEBP'
+    );
+  }
+  if (mimeType === 'application/pdf') {
+    return buf.length >= 5 && buf.toString('ascii', 0, 5) === '%PDF-';
+  }
+  return false;
+}
+
+const approvalChecklistSchema = z.object({
+  agreement_signed: z.boolean().default(false),
+  brochure_uploaded: z.boolean().default(false),
+  payment_done: z.boolean().default(false),
+});
+
+function isProjectPubliclyLive(project: Record<string, any>, db = getDb()): boolean {
+  if (!project || project.status !== 'ACTIVE') return false;
+  const builder = db.builders.find((b) => b.builder_id === project.builder_id);
+  return Boolean(builder && builder.verification_status === 'VERIFIED');
+}
 
 const decimalString = z
   .string()
@@ -375,10 +441,16 @@ function hydrateProjectCard(project: Record<string, any>, includeRates = true) {
       ? 'LOW_RISE'
       : 'HIGH_RISE');
 
+  const resolvedMrp = project.mrp_per_sqyd ?? project.price_per_sqyd ?? null;
+  const resolvedFreelancerRate = project.freelancer_rate_per_sqyd ?? null;
+
   return {
     ...project,
     build_type: resolvedBuildType,
-    price_per_sqyd: includeRates ? (project.price_per_sqyd ?? null) : null,
+    price_per_sqyd: includeRates ? resolvedMrp : null,
+    mrp_per_sqyd: includeRates ? resolvedMrp : null,
+    freelancer_rate_per_sqyd: includeRates ? resolvedFreelancerRate : null,
+    commission_release_pct: Number(project.commission_release_pct ?? 25),
     builder_name: builder?.brand_name || 'Developer',
     builder_verification: builder?.verification_status || 'PENDING',
     rates_hidden: !includeRates,
@@ -425,6 +497,7 @@ apiRouter.get('/auth/status', (_req, res) => {
     admin_env_configured: Boolean(env.adminBootstrapPasscode),
     admin_claimed: claimed,
     bootstrap_available: !env.adminBootstrapPasscode && !claimed,
+    smtp_configured: isSmtpConfigured(),
   });
 });
 
@@ -506,102 +579,451 @@ apiRouter.post('/auth/claim-admin', async (req, res) => {
   }
 });
 
-apiRouter.post('/auth/register', async (req, res) => {
+function hashSignupOtp(otp: string, salt: string): string {
+  return crypto.createHash('sha256').update(`${salt}:${otp}`).digest('hex');
+}
+
+function verifySignupOtpHash(otp: string, salt: string, expectedHash: string): boolean {
+  const actual = Buffer.from(hashSignupOtp(otp, salt), 'hex');
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+const SIGNUP_OTP_TTL_MS = 10 * 60_000;
+const SIGNUP_OTP_RESEND_COOLDOWN_MS = 30_000;
+const SIGNUP_OTP_MAX_ATTEMPTS = 5;
+
+const requestOtpSchema = z.discriminatedUnion('account_role', [
+  z.object({
+    account_role: z.literal('PARTNER'),
+    full_name: z.string().trim().min(2).max(100),
+    email: z.string().trim().email().max(160),
+    mobile: z.string().trim().min(10).max(18),
+    password: z.string().min(8).max(128),
+    partner_type: z.enum(['FREELANCER', 'CONSULTANT', 'DEALER']).default('CONSULTANT'),
+    display_name: z.string().trim().min(2).max(120).optional(),
+    pan_ref: z.string().trim().max(40).optional(),
+    gst_ref: z.string().trim().max(40).optional(),
+    rera_ref: z.string().trim().max(80).optional(),
+    referral_code: z.string().trim().max(24).optional(),
+  }),
+  z.object({
+    account_role: z.literal('BUILDER'),
+    full_name: z.string().trim().min(2).max(100),
+    email: z.string().trim().email().max(160),
+    mobile: z.string().trim().min(10).max(18),
+    password: z.string().min(8).max(128),
+    brand_name: z.string().trim().min(2).max(120),
+    legal_name: z.string().trim().min(2).max(160),
+    registration_ref: z.string().trim().min(3).max(80),
+    city: z.string().trim().min(2).max(80),
+  }),
+]);
+
+// Step 1: Validate registration fields and email a 6-digit OTP. Account is NOT created until verified.
+apiRouter.post('/auth/register/request-otp', async (req, res) => {
+  try {
+    const rawBody = {
+      ...(req.body && typeof req.body === 'object' ? req.body : {}),
+      account_role: req.body?.account_role === 'BUILDER' ? 'BUILDER' : 'PARTNER',
+    };
+    const body = requestOtpSchema.parse(rawBody);
+    const db = getDb();
+    const email = normalizeEmail(body.email);
+    const mobile = normalizeMobile(body.mobile);
+
+    if (db.users.some((u) => u.email === email)) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+    if (db.users.some((u) => u.mobile && normalizeMobile(u.mobile) === mobile)) {
+      res.status(409).json({ error: 'An account with this mobile number already exists.' });
+      return;
+    }
+    if (body.account_role === 'BUILDER') {
+      const regRef = body.registration_ref.trim().toUpperCase();
+      if (db.builders.some((b) => String(b.registration_ref || '').toUpperCase() === regRef)) {
+        res.status(409).json({ error: 'A builder with this RERA / Registration reference already exists.' });
+        return;
+      }
+    }
+
+    const existingChallenge = (db.registration_otps || []).find((o) => o.email === email);
+    if (existingChallenge?.last_sent_at) {
+      const elapsed = Date.now() - new Date(existingChallenge.last_sent_at).getTime();
+      if (elapsed < SIGNUP_OTP_RESEND_COOLDOWN_MS) {
+        const waitSec = Math.ceil((SIGNUP_OTP_RESEND_COOLDOWN_MS - elapsed) / 1000);
+        res.status(429).json({ error: `Please wait ${waitSec}s before requesting another OTP.` });
+        return;
+      }
+    }
+
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const otpSalt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashSignupOtp(otp, otpSalt);
+    const nowIso = new Date().toISOString();
+    const expiresAtIso = new Date(Date.now() + SIGNUP_OTP_TTL_MS).toISOString();
+    const passwordHash = hashPassword(body.password);
+
+    const pendingPayload =
+      body.account_role === 'BUILDER'
+        ? {
+            account_role: 'BUILDER' as const,
+            full_name: body.full_name,
+            email,
+            mobile,
+            password_hash: passwordHash,
+            brand_name: body.brand_name,
+            legal_name: body.legal_name,
+            registration_ref: body.registration_ref.trim().toUpperCase(),
+            city: body.city,
+          }
+        : {
+            account_role: 'PARTNER' as const,
+            full_name: body.full_name,
+            email,
+            mobile,
+            password_hash: passwordHash,
+            partner_type: body.partner_type,
+            display_name: body.display_name || body.full_name,
+            pan_ref: body.pan_ref ? body.pan_ref.toUpperCase() : null,
+            gst_ref: body.gst_ref ? body.gst_ref.toUpperCase() : null,
+            rera_ref: body.rera_ref || null,
+            referral_code: (body.referral_code || '').trim().toUpperCase() || null,
+          };
+
+    const emailResult = await sendSignupOtpEmail({
+      to: email,
+      fullName: body.full_name,
+      accountRole: body.account_role,
+      otp,
+      expiresAtIso,
+    });
+
+    await removeDoc('registration_otps', (o) => o.email === email);
+    const otpId = crypto.randomUUID();
+    await appendDoc('registration_otps', {
+      _id: otpId,
+      otp_id: otpId,
+      email,
+      account_role: body.account_role,
+      otp_hash: otpHash,
+      otp_salt: otpSalt,
+      pending_payload: pendingPayload,
+      attempts: 0,
+      expires_at: expiresAtIso,
+      last_sent_at: nowIso,
+      email_delivery_mode: emailResult.mode,
+      created_at: nowIso,
+    });
+
+    const showPreviewOtp =
+      emailResult.mode === 'preview' && env.nodeEnv !== 'production' && !isSmtpConfigured();
+
+    res.json({
+      otp_sent: true,
+      email,
+      account_role: body.account_role,
+      expires_at: expiresAtIso,
+      email_delivered: emailResult.delivered,
+      email_mode: emailResult.mode,
+      email_error: emailResult.error || null,
+      preview_otp: showPreviewOtp ? otp : null,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to send verification OTP.' });
+  }
+});
+
+// Resend OTP for an existing pending registration challenge
+apiRouter.post('/auth/register/resend-otp', async (req, res) => {
+  try {
+    const body = z.object({ email: z.string().trim().email().max(160) }).parse(req.body);
+    const db = getDb();
+    const email = normalizeEmail(body.email);
+    const challenge = (db.registration_otps || []).find((o) => o.email === email);
+    if (!challenge) {
+      res.status(404).json({ error: 'No pending registration found for this email. Please start again.' });
+      return;
+    }
+
+    const elapsed = Date.now() - new Date(challenge.last_sent_at || 0).getTime();
+    if (elapsed < SIGNUP_OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.ceil((SIGNUP_OTP_RESEND_COOLDOWN_MS - elapsed) / 1000);
+      res.status(429).json({ error: `Please wait ${waitSec}s before resending OTP.` });
+      return;
+    }
+
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const otpSalt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashSignupOtp(otp, otpSalt);
+    const nowIso = new Date().toISOString();
+    const expiresAtIso = new Date(Date.now() + SIGNUP_OTP_TTL_MS).toISOString();
+    const accountRole: 'PARTNER' | 'BUILDER' =
+      challenge.account_role === 'BUILDER' ? 'BUILDER' : 'PARTNER';
+
+    const emailResult = await sendSignupOtpEmail({
+      to: email,
+      fullName: challenge.pending_payload?.full_name || 'User',
+      accountRole,
+      otp,
+      expiresAtIso,
+    });
+
+    await updateDoc(
+      'registration_otps',
+      (o) => o.otp_id === challenge.otp_id,
+      (o) => ({
+        ...o,
+        otp_hash: otpHash,
+        otp_salt: otpSalt,
+        attempts: 0,
+        expires_at: expiresAtIso,
+        last_sent_at: nowIso,
+        email_delivery_mode: emailResult.mode,
+      })
+    );
+
+    const showPreviewOtp =
+      emailResult.mode === 'preview' && env.nodeEnv !== 'production' && !isSmtpConfigured();
+
+    res.json({
+      otp_sent: true,
+      email,
+      account_role: accountRole,
+      expires_at: expiresAtIso,
+      email_delivered: emailResult.delivered,
+      email_mode: emailResult.mode,
+      email_error: emailResult.error || null,
+      preview_otp: showPreviewOtp ? otp : null,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to resend verification OTP.' });
+  }
+});
+
+// Step 2: Verify the 6-digit OTP and only NOW create & activate the Partner or Builder account
+apiRouter.post('/auth/register/verify-otp', async (req, res) => {
   try {
     const body = z
       .object({
-        full_name: z.string().trim().min(2).max(100),
         email: z.string().trim().email().max(160),
-        mobile: z.string().trim().min(10).max(18),
-        password: z.string().min(8).max(128),
-        partner_type: z.enum(['FREELANCER', 'CONSULTANT', 'DEALER']).default('CONSULTANT'),
-        display_name: z.string().trim().min(2).max(120).optional(),
-        rera_ref: z.string().trim().max(80).optional(),
-        referral_code: z.string().trim().max(24).optional(),
+        otp: z.string().trim().regex(/^\d{6}$/, 'OTP must be a 6-digit number.'),
       })
       .parse(req.body);
 
     const db = getDb();
     const email = normalizeEmail(body.email);
-    const mobile = normalizeMobile(body.mobile);
+    const challenge = (db.registration_otps || []).find((o) => o.email === email);
+    if (!challenge) {
+      res.status(400).json({ error: 'No pending OTP found for this email. Please request a new OTP.' });
+      return;
+    }
+
+    if (new Date(challenge.expires_at).getTime() < Date.now()) {
+      await removeDoc('registration_otps', (o) => o.otp_id === challenge.otp_id);
+      res.status(410).json({ error: 'This OTP has expired. Please request a new OTP.' });
+      return;
+    }
+
+    if (Number(challenge.attempts || 0) >= SIGNUP_OTP_MAX_ATTEMPTS) {
+      await removeDoc('registration_otps', (o) => o.otp_id === challenge.otp_id);
+      res.status(429).json({ error: 'Too many invalid attempts. Please request a new OTP.' });
+      return;
+    }
+
+    const ok = verifySignupOtpHash(body.otp, String(challenge.otp_salt), String(challenge.otp_hash));
+    if (!ok) {
+      const nextAttempts = Number(challenge.attempts || 0) + 1;
+      if (nextAttempts >= SIGNUP_OTP_MAX_ATTEMPTS) {
+        await removeDoc('registration_otps', (o) => o.otp_id === challenge.otp_id);
+        res.status(429).json({ error: 'Too many invalid attempts. Please request a new OTP.' });
+        return;
+      }
+      await updateDoc(
+        'registration_otps',
+        (o) => o.otp_id === challenge.otp_id,
+        (o) => ({ ...o, attempts: nextAttempts })
+      );
+      const remaining = SIGNUP_OTP_MAX_ATTEMPTS - nextAttempts;
+      res.status(400).json({ error: `Invalid OTP. ${remaining} attempt(s) remaining.` });
+      return;
+    }
+
+    const p = challenge.pending_payload || {};
     if (db.users.some((u) => u.email === email)) {
+      await removeDoc('registration_otps', (o) => o.otp_id === challenge.otp_id);
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
-    if (db.users.some((u) => u.mobile === mobile)) {
+    if (p.mobile && db.users.some((u) => u.mobile && normalizeMobile(u.mobile) === normalizeMobile(p.mobile))) {
+      await removeDoc('registration_otps', (o) => o.otp_id === challenge.otp_id);
       res.status(409).json({ error: 'An account with this mobile number already exists.' });
       return;
     }
+    if (
+      challenge.account_role === 'BUILDER' &&
+      db.builders.some((b) => String(b.registration_ref || '').toUpperCase() === String(p.registration_ref || '').toUpperCase())
+    ) {
+      await removeDoc('registration_otps', (o) => o.otp_id === challenge.otp_id);
+      res.status(409).json({ error: 'A builder with this RERA / Registration reference already exists.' });
+      return;
+    }
 
-    const referralInput = (body.referral_code || '').trim().toUpperCase();
-    const referringPartner = referralInput
-      ? db.partner_profiles.find((p) => getPartnerReferralCode(p) === referralInput)
-      : null;
+    // Consume challenge atomically before creating the account
+    await removeDoc('registration_otps', (o) => o.otp_id === challenge.otp_id);
 
+    const nowIso = new Date().toISOString();
     const userId = crypto.randomUUID();
-    const partnerId = crypto.randomUUID();
-    const ownReferralCode = generateUniqueReferralCode();
     await appendDoc('users', {
       _id: userId,
       user_id: userId,
       email,
-      mobile,
-      full_name: body.full_name,
-      password_hash: hashPassword(body.password),
+      mobile: p.mobile || null,
+      full_name: p.full_name,
+      password_hash: p.password_hash,
       status: 'ACTIVE',
-      created_at: new Date().toISOString(),
-    });
-    await appendDoc('user_roles', {
-      _id: crypto.randomUUID(),
-      user_role_id: crypto.randomUUID(),
-      user_id: userId,
-      role_id: 'role-partner',
-      role_code: 'PARTNER',
-      scope_type: 'PARTNER',
-      scope_id: partnerId,
-    });
-    await appendDoc('partner_profiles', {
-      _id: partnerId,
-      partner_id: partnerId,
-      user_id: userId,
-      partner_type: body.partner_type,
-      display_name: body.display_name || body.full_name,
-      kyc_status: 'PENDING',
-      pan_ref: null,
-      gst_ref: null,
-      rera_ref: body.rera_ref || null,
-      referral_code: ownReferralCode,
-      referred_by_partner_id: referringPartner?.partner_id || null,
-      created_at: new Date().toISOString(),
+      email_verified: true,
+      email_verified_at: nowIso,
+      created_at: nowIso,
     });
 
-    if (referringPartner) {
-      await appendDoc('notifications', {
+    if (challenge.account_role === 'BUILDER') {
+      const builderId = crypto.randomUUID();
+      await appendDoc('user_roles', {
         _id: crypto.randomUUID(),
-        notification_id: crypto.randomUUID(),
-        user_id: referringPartner.user_id,
-        channel: 'EMAIL',
-        template_code: 'REFERRAL_JOINED',
-        summary: `${body.display_name || body.full_name} joined DealKarta using your referral code ${referralInput}.`,
-        status: 'SENT',
-        sent_at: new Date().toISOString(),
+        user_role_id: crypto.randomUUID(),
+        user_id: userId,
+        role_id: 'role-builder',
+        role_code: 'BUILDER',
+        scope_type: 'BUILDER',
+        scope_id: builderId,
+      });
+      await appendDoc('builders', {
+        _id: builderId,
+        builder_id: builderId,
+        legal_name: p.legal_name,
+        brand_name: p.brand_name,
+        registration_ref: p.registration_ref,
+        authorised_contact: p.full_name,
+        contact_email: email,
+        city: p.city,
+        verification_status: 'PENDING',
+        verification_checklist: null,
+        created_at: nowIso,
+      });
+      await appendDoc('builder_members', {
+        _id: crypto.randomUUID(),
+        builder_member_id: crypto.randomUUID(),
+        builder_id: builderId,
+        user_id: userId,
+        role: 'ADMIN',
+        status: 'ACTIVE',
+      });
+
+      const staffUsers = db.users.filter((u) => {
+        const uRoles = getUserRoles(u.user_id);
+        return (
+          uRoles.includes('MASTER') ||
+          uRoles.includes('OPS') ||
+          userHasPermission(u.user_id, 'manage_verifications')
+        );
+      });
+      for (const staff of staffUsers) {
+        await appendDoc('notifications', {
+          _id: crypto.randomUUID(),
+          notification_id: crypto.randomUUID(),
+          user_id: staff.user_id,
+          channel: 'EMAIL',
+          template_code: 'BUILDER_REGISTERED',
+          summary: `New email-verified builder "${p.brand_name}" (${p.city}) registered and awaits verification.`,
+          status: 'SENT',
+          sent_at: nowIso,
+        });
+      }
+
+      await writeAudit(userId, 'builders', builderId, 'BUILDER_REGISTERED', null, {
+        email,
+        brand_name: p.brand_name,
+        city: p.city,
+        email_verified: true,
+      });
+    } else {
+      const partnerId = crypto.randomUUID();
+      const referralInput = String(p.referral_code || '').trim().toUpperCase();
+      const referringPartner = referralInput
+        ? db.partner_profiles.find((pr) => getPartnerReferralCode(pr) === referralInput)
+        : null;
+      const ownReferralCode = generateUniqueReferralCode();
+
+      await appendDoc('user_roles', {
+        _id: crypto.randomUUID(),
+        user_role_id: crypto.randomUUID(),
+        user_id: userId,
+        role_id: 'role-partner',
+        role_code: 'PARTNER',
+        scope_type: 'PARTNER',
+        scope_id: partnerId,
+      });
+      await appendDoc('partner_profiles', {
+        _id: partnerId,
+        partner_id: partnerId,
+        user_id: userId,
+        partner_type: p.partner_type || 'CONSULTANT',
+        display_name: p.display_name || p.full_name,
+        kyc_status: 'PENDING',
+        pan_ref: p.pan_ref || null,
+        gst_ref: p.gst_ref || null,
+        rera_ref: p.rera_ref || null,
+        referral_code: ownReferralCode,
+        referred_by_partner_id: referringPartner?.partner_id || null,
+        kyc_documents: [],
+        created_at: nowIso,
+      });
+
+      if (referringPartner) {
+        await appendDoc('notifications', {
+          _id: crypto.randomUUID(),
+          notification_id: crypto.randomUUID(),
+          user_id: referringPartner.user_id,
+          channel: 'EMAIL',
+          template_code: 'REFERRAL_JOINED',
+          summary: `${p.display_name || p.full_name} joined DealKarta using your referral code ${referralInput}.`,
+          status: 'SENT',
+          sent_at: nowIso,
+        });
+      }
+
+      await writeAudit(userId, 'partner_profiles', partnerId, 'PARTNER_REGISTERED', null, {
+        email,
+        partner_type: p.partner_type || 'CONSULTANT',
+        referred_by_partner_id: referringPartner?.partner_id || null,
+        email_verified: true,
       });
     }
-
-    await writeAudit(userId, 'partner_profiles', partnerId, 'PARTNER_REGISTERED', null, {
-      email,
-      partner_type: body.partner_type,
-      referred_by_partner_id: referringPartner?.partner_id || null,
-    });
 
     const roles = getUserRoles(userId);
     const token = signSessionToken(userId, email, roles);
     const userRecord = db.users.find((u) => u.user_id === userId)!;
-    res.status(201).json({ token, user: sanitizeUser(userRecord) });
+    res.status(201).json({
+      token,
+      user: sanitizeUser(userRecord),
+      account_role: challenge.account_role,
+    });
   } catch (err) {
     if (handleZodError(err, res)) return;
-    res.status(500).json({ error: 'Registration failed.' });
+    res.status(500).json({ error: 'OTP verification failed.' });
   }
+});
+
+// Direct unverified registration is disabled so email OTP verification cannot be bypassed
+apiRouter.post('/auth/register', (_req, res) => {
+  res.status(400).json({
+    error: 'Email OTP verification is required to create an account. Please verify your email OTP first.',
+  });
 });
 
 apiRouter.post('/auth/login', async (req, res) => {
@@ -1391,7 +1813,7 @@ apiRouter.get('/overview', attachOptionalAuth, (req: AuthedRequest, res) => {
   const revealLedger = settings.show_live_ledger || isMaster;
   const revealRates = isAuthed;
 
-  const activeProjects = db.projects.filter((p) => p.status === 'ACTIVE');
+  const activeProjects = db.projects.filter((p) => isProjectPubliclyLive(p, db));
   const pendingProjectsCount = db.projects.filter((p) => p.status === 'PENDING_APPROVAL').length;
   const citiesCovered = new Set(activeProjects.map((p) => String(p.city || '').trim().toLowerCase()).filter(Boolean)).size;
   const staleProjects = activeProjects.filter((p) => {
@@ -1443,11 +1865,13 @@ apiRouter.get('/overview', attachOptionalAuth, (req: AuthedRequest, res) => {
       open_duplicates: db.duplicate_cases.filter((d) => d.resolution === 'OPEN').length,
       bookings: db.bookings.length,
       open_tickets: db.support_tickets.filter((t) => t.status !== 'RESOLVED').length,
+      pending_project_changes: (db.project_change_requests || []).filter((r) => r.status === 'PENDING').length,
       pending_verifications:
         db.partner_profiles.filter((p) => p.kyc_status === 'PENDING').length +
         db.builders.filter((b) => b.verification_status === 'PENDING').length +
         db.agencies.filter((a) => a.verification_status === 'PENDING').length +
-        pendingProjectsCount,
+        pendingProjectsCount +
+        (db.project_change_requests || []).filter((r) => r.status === 'PENDING').length,
     },
     financials: {
       currency: 'INR',
@@ -1458,22 +1882,38 @@ apiRouter.get('/overview', attachOptionalAuth, (req: AuthedRequest, res) => {
     },
     funnel,
     featured_projects: activeProjects.map((p) => hydrateProjectCard(p, revealRates)),
-    recent_audit: isAuthed
-      ? [...db.audit_logs]
-          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-          .slice(0, 6)
-          .map((a) => ({
-            audit_id: a.audit_id,
-            entity_type: a.entity_type,
-            action: a.action,
-            entity_id: a.entity_id,
-            created_at: a.created_at,
-          }))
-      : [],
+    recent_audit:
+      req.auth &&
+      (getUserRoles(req.auth.user_id).some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+        userHasPermission(req.auth.user_id, 'view_audit'))
+        ? [...db.audit_logs]
+            .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+            .slice(0, 6)
+            .map((a) => ({
+              audit_id: a.audit_id,
+              entity_type: a.entity_type,
+              action: a.action,
+              entity_id: a.entity_id,
+              created_at: a.created_at,
+            }))
+        : [],
   });
 });
 
 // ---------- PROJECTS, INVENTORY SNAPSHOTS & MANDATE VERSIONS ----------
+
+function isBuilderOnlyUser(userId: string): boolean {
+  const roles = getUserRoles(userId);
+  if (!roles.includes('BUILDER')) return false;
+  const isStaff =
+    roles.includes('MASTER') ||
+    roles.includes('OPS') ||
+    roles.includes('FINANCE') ||
+    (roles.includes('ADMIN') &&
+      (userHasPermission(userId, 'manage_projects') ||
+        userHasPermission(userId, 'manage_verifications')));
+  return !isStaff;
+}
 
 apiRouter.get('/projects', attachOptionalAuth, (req: AuthedRequest, res) => {
   const db = getDb();
@@ -1486,18 +1926,21 @@ apiRouter.get('/projects', attachOptionalAuth, (req: AuthedRequest, res) => {
       (userHasPermission(req.auth.user_id, 'manage_projects') ||
         userHasPermission(req.auth.user_id, 'manage_verifications')));
   const builderIds = req.auth ? getBuilderIdsForUser(req.auth.user_id) : [];
+  const builderOnly = req.auth ? isBuilderOnlyUser(req.auth.user_id) : false;
 
   const city = typeof req.query.city === 'string' ? req.query.city.trim().toLowerCase() : '';
   const category = typeof req.query.category === 'string' ? req.query.category.trim().toUpperCase() : '';
   const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
   const filtered = db.projects.filter((p) => {
-    // Only approved ACTIVE projects are visible publicly; builders see their own pending submissions
-    if (p.status !== 'ACTIVE') {
-      const isOwnSubmission =
-        Boolean(req.auth) &&
-        (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
-      if (!canSeeAll && !isOwnSubmission) return false;
+    const isOwnProject =
+      Boolean(req.auth) &&
+      (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
+    // Builder companies can strictly see ONLY their own projects (never other builders' projects)
+    if (builderOnly && !isOwnProject) return false;
+    // Only approved ACTIVE projects from VERIFIED builders are visible publicly; builders see their own pending submissions
+    if (!isProjectPubliclyLive(p, db)) {
+      if (!canSeeAll && !isOwnProject) return false;
     }
     if (city && city !== 'all' && p.city.toLowerCase() !== city) return false;
     if (category && category !== 'ALL' && p.category !== category) return false;
@@ -1512,10 +1955,26 @@ apiRouter.get('/projects', attachOptionalAuth, (req: AuthedRequest, res) => {
     return true;
   });
 
+  const buildersOut = builderOnly
+    ? db.builders.filter((b) => builderIds.includes(b.builder_id))
+    : db.builders;
+
   res.json({
     rates_hidden: !isAuthed,
-    projects: filtered.map((p) => hydrateProjectCard(p, isAuthed)),
-    builders: db.builders.map((b) => ({
+    projects: filtered.map((p) => {
+      const card = hydrateProjectCard(p, isAuthed);
+      const isOwnProject =
+        Boolean(req.auth) &&
+        (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
+      if (isOwnProject || canSeeAll) {
+        return {
+          ...card,
+          pending_change_request: getPendingChangeSummary(p.project_id, db),
+        };
+      }
+      return card;
+    }),
+    builders: buildersOut.map((b) => ({
       builder_id: b.builder_id,
       brand_name: b.brand_name,
       verification_status: b.verification_status,
@@ -1532,18 +1991,25 @@ apiRouter.get('/projects/:id', attachOptionalAuth, (req: AuthedRequest, res) => 
     return;
   }
 
-  if (project.status !== 'ACTIVE') {
-    const roles = req.auth ? getUserRoles(req.auth.user_id) : [];
-    const canSeeAll =
-      roles.includes('MASTER') ||
-      roles.includes('OPS') ||
-      (req.auth &&
-        (userHasPermission(req.auth.user_id, 'manage_projects') ||
-          userHasPermission(req.auth.user_id, 'manage_verifications')));
-    const builderIds = req.auth ? getBuilderIdsForUser(req.auth.user_id) : [];
-    const isOwnSubmission =
-      Boolean(req.auth) &&
-      (project.submitted_by === req.auth!.user_id || builderIds.includes(project.builder_id));
+  const roles = req.auth ? getUserRoles(req.auth.user_id) : [];
+  const canSeeAll =
+    roles.includes('MASTER') ||
+    roles.includes('OPS') ||
+    (req.auth &&
+      (userHasPermission(req.auth.user_id, 'manage_projects') ||
+        userHasPermission(req.auth.user_id, 'manage_verifications')));
+  const builderIds = req.auth ? getBuilderIdsForUser(req.auth.user_id) : [];
+  const builderOnly = req.auth ? isBuilderOnlyUser(req.auth.user_id) : false;
+  const isOwnSubmission =
+    Boolean(req.auth) &&
+    (project.submitted_by === req.auth!.user_id || builderIds.includes(project.builder_id));
+
+  if (builderOnly && !isOwnSubmission) {
+    res.status(404).json({ error: 'Project not found.' });
+    return;
+  }
+
+  if (!isProjectPubliclyLive(project, db)) {
     if (!canSeeAll && !isOwnSubmission) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -1571,15 +2037,1690 @@ apiRouter.get('/projects/:id', attachOptionalAuth, (req: AuthedRequest, res) => 
       return { ...m, agreement_ref: agreement?.reference_code || null, versions };
     });
 
+  const baseCard = hydrateProjectCard(project, isAuthed);
+  const projectOut =
+    isOwnSubmission || canSeeAll
+      ? {
+          ...baseCard,
+          pending_change_request: getPendingChangeSummary(project.project_id, db),
+        }
+      : baseCard;
+
   res.json({
     rates_hidden: !isAuthed,
-    project: hydrateProjectCard(project, isAuthed),
+    project: projectOut,
     builder,
     inventory_snapshots: snapshots,
     documents,
     media,
     mandates,
   });
+});
+
+// ---------- PROJECT ASSET UPLOADS (PICTURES & BROCHURES) ----------
+
+apiRouter.post(
+  '/uploads/project-asset',
+  requireAuth,
+  requirePerm('manage_projects', 'OPS', 'BUILDER'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const body = z
+        .object({
+          filename: z.string().trim().min(1).max(160),
+          mime_type: z.string().trim().min(3).max(80),
+          content_base64: z.string().min(4),
+        })
+        .parse(req.body);
+
+      const mime = body.mime_type.toLowerCase();
+      const spec = ALLOWED_UPLOAD_MIMES[mime];
+      if (!spec) {
+        res.status(400).json({ error: 'Only JPG, PNG, WebP images and PDF brochures are allowed.' });
+        return;
+      }
+
+      const rawBase64 = body.content_base64.replace(/^data:[^;]+;base64,/, '').trim();
+      const buffer = Buffer.from(rawBase64, 'base64');
+      if (buffer.length === 0) {
+        res.status(400).json({ error: 'Uploaded file is empty.' });
+        return;
+      }
+      if (buffer.length > spec.maxBytes) {
+        const maxMb = Math.round(spec.maxBytes / (1024 * 1024));
+        res.status(413).json({ error: `File exceeds the ${maxMb} MB limit.` });
+        return;
+      }
+      if (!hasValidMagicBytes(buffer, mime)) {
+        res.status(400).json({ error: 'File content does not match the declared file type.' });
+        return;
+      }
+
+      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      const safeName = `${crypto.randomUUID()}${spec.ext}`;
+      const resolvedPath = path.resolve(UPLOADS_DIR, safeName);
+      if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload destination.' });
+        return;
+      }
+      fs.writeFileSync(resolvedPath, buffer);
+
+      const cleanOriginalName = path.basename(body.filename).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
+      res.status(201).json({
+        url: `/api/uploads/${safeName}`,
+        mime_type: mime,
+        size_bytes: buffer.length,
+        original_name: cleanOriginalName,
+        kind: spec.kind,
+      });
+    } catch (err) {
+      if (handleZodError(err, res)) return;
+      res.status(500).json({ error: 'Failed to store uploaded file.' });
+    }
+  }
+);
+
+apiRouter.get('/uploads/:filename', (req, res) => {
+  const filename = String(req.params.filename || '');
+  if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp|pdf)$/i.test(filename)) {
+    res.status(400).json({ error: 'Invalid file identifier.' });
+    return;
+  }
+  const resolvedPath = path.resolve(UPLOADS_DIR, filename);
+  if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+    res.status(404).json({ error: 'File not found.' });
+    return;
+  }
+  const ext = path.extname(filename).toLowerCase();
+  const mime = EXT_TO_MIME[ext] || 'application/octet-stream';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  if (ext === '.pdf') {
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+  }
+  res.sendFile(resolvedPath);
+});
+
+// ---------- PRIVATE PARTNER KYC DOCUMENT UPLOADS ----------
+
+function canManagePartnerKyc(userId: string): boolean {
+  const roles = getUserRoles(userId);
+  return (
+    roles.includes('MASTER') ||
+    roles.includes('OPS') ||
+    userHasPermission(userId, 'manage_verifications')
+  );
+}
+
+function canViewPartnerKyc(userId: string): boolean {
+  const roles = getUserRoles(userId);
+  return (
+    canManagePartnerKyc(userId) ||
+    roles.includes('FINANCE') ||
+    userHasPermission(userId, 'manage_leads') ||
+    userHasPermission(userId, 'manage_bookings') ||
+    userHasPermission(userId, 'view_audit')
+  );
+}
+
+apiRouter.post('/uploads/kyc-doc', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const userId = req.auth!.user_id;
+    const isPartner = Boolean(getPartnerIdForUser(userId));
+    if (!isPartner && !canManagePartnerKyc(userId)) {
+      res.status(403).json({ error: 'Only partners or verification staff can upload KYC documents.' });
+      return;
+    }
+
+    const body = z
+      .object({
+        filename: z.string().trim().min(1).max(160),
+        mime_type: z.string().trim().min(3).max(80),
+        content_base64: z.string().min(4),
+      })
+      .parse(req.body);
+
+    const mime = body.mime_type.toLowerCase();
+    const spec = ALLOWED_UPLOAD_MIMES[mime];
+    if (!spec) {
+      res.status(400).json({ error: 'Only JPG, PNG, WebP images and PDF files are allowed for KYC documents.' });
+      return;
+    }
+
+    const rawBase64 = body.content_base64.replace(/^data:[^;]+;base64,/, '').trim();
+    const buffer = Buffer.from(rawBase64, 'base64');
+    if (buffer.length === 0) {
+      res.status(400).json({ error: 'Uploaded file is empty.' });
+      return;
+    }
+    if (buffer.length > spec.maxBytes) {
+      const maxMb = Math.round(spec.maxBytes / (1024 * 1024));
+      res.status(413).json({ error: `File exceeds the ${maxMb} MB limit.` });
+      return;
+    }
+    if (!hasValidMagicBytes(buffer, mime)) {
+      res.status(400).json({ error: 'File content does not match the declared file type.' });
+      return;
+    }
+
+    fs.mkdirSync(KYC_UPLOADS_DIR, { recursive: true });
+    const safeName = `${crypto.randomUUID()}${spec.ext}`;
+    const resolvedPath = path.resolve(KYC_UPLOADS_DIR, safeName);
+    if (!resolvedPath.startsWith(KYC_UPLOADS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload destination.' });
+      return;
+    }
+    fs.writeFileSync(resolvedPath, buffer);
+
+    const cleanOriginalName = path.basename(body.filename).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
+    res.status(201).json({
+      filename: safeName,
+      url: `/api/kyc-files/${safeName}`,
+      mime_type: mime,
+      size_bytes: buffer.length,
+      original_name: cleanOriginalName,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to store KYC document.' });
+  }
+});
+
+apiRouter.get('/kyc-files/:filename', requireAuth, (req: AuthedRequest, res) => {
+  const filename = String(req.params.filename || '');
+  if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp|pdf)$/i.test(filename)) {
+    res.status(400).json({ error: 'Invalid file identifier.' });
+    return;
+  }
+
+  const userId = req.auth!.user_id;
+  const db = getDb();
+  const isStaff = canViewPartnerKyc(userId);
+  if (!isStaff) {
+    const ownPartner = db.partner_profiles.find((p) => p.user_id === userId);
+    const ownsFile = Boolean(
+      ownPartner &&
+        Array.isArray(ownPartner.kyc_documents) &&
+        ownPartner.kyc_documents.some(
+          (d: Record<string, any>) =>
+            d?.filename === filename || d?.url === `/api/kyc-files/${filename}`
+        )
+    );
+    if (!ownsFile) {
+      res.status(403).json({ error: 'You do not have access to this KYC document.' });
+      return;
+    }
+  }
+
+  const resolvedPath = path.resolve(KYC_UPLOADS_DIR, filename);
+  if (!resolvedPath.startsWith(KYC_UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+    res.status(404).json({ error: 'KYC document file not found.' });
+    return;
+  }
+  const ext = path.extname(filename).toLowerCase();
+  const mime = EXT_TO_MIME[ext] || 'application/octet-stream';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (ext === '.pdf') {
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+  }
+  res.sendFile(resolvedPath);
+});
+
+// Payment receipt proof upload & authenticated serving
+apiRouter.post('/uploads/payment-proof', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const userId = req.auth!.user_id;
+    const roles = getUserRoles(userId);
+    const isPartner = Boolean(getPartnerIdForUser(userId));
+    const isBuilder = roles.includes('BUILDER') || getBuilderIdsForUser(userId).length > 0;
+    const isStaff =
+      roles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+      userHasPermission(userId, 'manage_bookings') ||
+      userHasPermission(userId, 'manage_finance');
+
+    if (!isPartner && !isBuilder && !isStaff) {
+      res.status(403).json({ error: 'Only partners, builders, or booking staff can upload payment proofs.' });
+      return;
+    }
+
+    const body = z
+      .object({
+        filename: z.string().trim().min(1).max(160),
+        mime_type: z.string().trim().min(3).max(80),
+        content_base64: z.string().min(4),
+      })
+      .parse(req.body);
+
+    const mime = body.mime_type.toLowerCase();
+    const spec = ALLOWED_UPLOAD_MIMES[mime];
+    if (!spec) {
+      res.status(400).json({ error: 'Only JPG, PNG, WebP images and PDF files are allowed for payment proofs.' });
+      return;
+    }
+
+    const rawBase64 = body.content_base64.replace(/^data:[^;]+;base64,/, '').trim();
+    const buffer = Buffer.from(rawBase64, 'base64');
+    if (buffer.length === 0) {
+      res.status(400).json({ error: 'Uploaded file is empty.' });
+      return;
+    }
+    if (buffer.length > spec.maxBytes) {
+      const maxMb = Math.round(spec.maxBytes / (1024 * 1024));
+      res.status(413).json({ error: `File exceeds the ${maxMb} MB limit.` });
+      return;
+    }
+    if (!hasValidMagicBytes(buffer, mime)) {
+      res.status(400).json({ error: 'File content does not match the declared file type.' });
+      return;
+    }
+
+    fs.mkdirSync(PAYMENT_UPLOADS_DIR, { recursive: true });
+    const safeName = `${crypto.randomUUID()}${spec.ext}`;
+    const resolvedPath = path.resolve(PAYMENT_UPLOADS_DIR, safeName);
+    if (!resolvedPath.startsWith(PAYMENT_UPLOADS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload destination.' });
+      return;
+    }
+    fs.writeFileSync(resolvedPath, buffer);
+
+    const cleanOriginalName = path.basename(body.filename).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
+    res.status(201).json({
+      filename: safeName,
+      url: `/api/payment-proofs/${safeName}`,
+      mime_type: mime,
+      size_bytes: buffer.length,
+      original_name: cleanOriginalName,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to store payment proof.' });
+  }
+});
+
+apiRouter.get('/payment-proofs/:filename', requireAuth, (req: AuthedRequest, res) => {
+  const filename = String(req.params.filename || '');
+  if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp|pdf)$/i.test(filename)) {
+    res.status(400).json({ error: 'Invalid file identifier.' });
+    return;
+  }
+
+  const userId = req.auth!.user_id;
+  const db = getDb();
+  const roles = getUserRoles(userId);
+  const isStaff =
+    roles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+    userHasPermission(userId, 'manage_bookings') ||
+    userHasPermission(userId, 'manage_finance') ||
+    userHasPermission(userId, 'view_audit');
+
+  if (!isStaff) {
+    const partnerId = getPartnerIdForUser(userId);
+    const builderIds = getBuilderIdsForUser(userId);
+    const matchingBooking = db.bookings.find(
+      (b) =>
+        Array.isArray(b.payment_history) &&
+        b.payment_history.some(
+          (ph: Record<string, any>) =>
+            ph?.proof_filename === filename || ph?.proof_url === `/api/payment-proofs/${filename}`
+        )
+    );
+    if (!matchingBooking) {
+      res.status(404).json({ error: 'Payment proof not found.' });
+      return;
+    }
+    const lead = db.leads.find((l) => l.lead_id === matchingBooking.lead_id);
+    const project = db.projects.find((p) => p.project_id === matchingBooking.project_id);
+    const ownsAsPartner = Boolean(
+      partnerId && (lead?.partner_id === partnerId || matchingBooking.booked_by_partner_id === partnerId)
+    );
+    const ownsAsBuilder = Boolean(project && builderIds.includes(project.builder_id));
+    if (!ownsAsPartner && !ownsAsBuilder) {
+      res.status(403).json({ error: 'You do not have access to this payment proof.' });
+      return;
+    }
+  }
+
+  const resolvedPath = path.resolve(PAYMENT_UPLOADS_DIR, filename);
+  if (!resolvedPath.startsWith(PAYMENT_UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+    res.status(404).json({ error: 'Payment proof file not found.' });
+    return;
+  }
+  const ext = path.extname(filename).toLowerCase();
+  const mime = EXT_TO_MIME[ext] || 'application/octet-stream';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (ext === '.pdf') {
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+  }
+  res.sendFile(resolvedPath);
+});
+
+apiRouter.post('/partners/kyc-documents', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        partner_id: z.string().min(1).optional(),
+        pan_ref: z.string().trim().max(40).optional(),
+        gst_ref: z.string().trim().max(40).optional(),
+        rera_ref: z.string().trim().max(80).optional(),
+        documents: z
+          .array(
+            z.object({
+              doc_type: z.enum(['PAN_CARD', 'AADHAAR_ID', 'RERA_CERT', 'BANK_CHEQUE', 'GST_CERT', 'OTHER']),
+              title: z.string().trim().min(1).max(120),
+              filename: z.string().regex(/^[a-f0-9-]+\.(jpg|jpeg|png|webp|pdf)$/i),
+              mime_type: z.string().trim().min(3).max(80),
+            })
+          )
+          .max(12)
+          .default([]),
+      })
+      .parse(req.body);
+
+    const userId = req.auth!.user_id;
+    const db = getDb();
+    const isStaff = canManagePartnerKyc(userId);
+    const targetPartnerId = body.partner_id && isStaff ? body.partner_id : getPartnerIdForUser(userId);
+    if (!targetPartnerId) {
+      res.status(403).json({ error: 'Partner profile not found for this account.' });
+      return;
+    }
+
+    const existingPartner = db.partner_profiles.find((p) => p.partner_id === targetPartnerId);
+    if (!existingPartner) {
+      res.status(404).json({ error: 'Partner not found.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const newDocs = body.documents.map((d) => ({
+      doc_id: crypto.randomUUID(),
+      doc_type: d.doc_type,
+      title: d.title,
+      filename: d.filename,
+      url: `/api/kyc-files/${d.filename}`,
+      mime_type: d.mime_type,
+      uploaded_by: userId,
+      uploaded_at: nowIso,
+    }));
+
+    const existingDocs = Array.isArray(existingPartner.kyc_documents) ? existingPartner.kyc_documents : [];
+    const mergedDocs = [...existingDocs, ...newDocs];
+
+    const updated = await updateDoc(
+      'partner_profiles',
+      (p) => p.partner_id === targetPartnerId,
+      (p) => ({
+        ...p,
+        pan_ref: body.pan_ref !== undefined ? (body.pan_ref.trim().toUpperCase() || null) : p.pan_ref,
+        gst_ref: body.gst_ref !== undefined ? (body.gst_ref.trim().toUpperCase() || null) : p.gst_ref,
+        rera_ref: body.rera_ref !== undefined ? (body.rera_ref.trim() || null) : p.rera_ref,
+        kyc_documents: mergedDocs,
+      })
+    );
+
+    await writeAudit(userId, 'partner_profiles', targetPartnerId, 'KYC_DOCUMENTS_UPDATED', null, {
+      added_count: newDocs.length,
+      total_docs: mergedDocs.length,
+    });
+
+    res.status(201).json({
+      partner: updated,
+      kyc_documents: mergedDocs,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to save KYC documents.' });
+  }
+});
+
+apiRouter.post('/partners/submit-kyc', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        pan_ref: z.string().trim().max(40).optional(),
+        gst_ref: z.string().trim().max(40).optional(),
+        rera_ref: z.string().trim().max(80).optional(),
+      })
+      .parse(req.body || {});
+
+    const userId = req.auth!.user_id;
+    const db = getDb();
+    const partnerId = getPartnerIdForUser(userId);
+    if (!partnerId) {
+      res.status(403).json({ error: 'Partner profile not found for this account.' });
+      return;
+    }
+
+    const partner = db.partner_profiles.find((p) => p.partner_id === partnerId);
+    if (!partner) {
+      res.status(404).json({ error: 'Partner not found.' });
+      return;
+    }
+
+    const docs = Array.isArray(partner.kyc_documents) ? partner.kyc_documents : [];
+    if (docs.length === 0) {
+      res.status(400).json({ error: 'Please upload at least one KYC document before submitting for verification.' });
+      return;
+    }
+
+    if (partner.kyc_status === 'VERIFIED') {
+      res.status(409).json({ error: 'Your KYC is already verified.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated = await updateDoc(
+      'partner_profiles',
+      (p) => p.partner_id === partnerId,
+      (p) => ({
+        ...p,
+        pan_ref: body.pan_ref !== undefined ? (body.pan_ref.trim().toUpperCase() || p.pan_ref || null) : p.pan_ref,
+        gst_ref: body.gst_ref !== undefined ? (body.gst_ref.trim().toUpperCase() || p.gst_ref || null) : p.gst_ref,
+        rera_ref: body.rera_ref !== undefined ? (body.rera_ref.trim() || p.rera_ref || null) : p.rera_ref,
+        kyc_status: 'PENDING',
+        kyc_submitted_at: nowIso,
+      })
+    );
+
+    // Notify Master/Admin verification staff
+    const staffUserIds = Array.from(
+      new Set(
+        db.users
+          .filter((u) => {
+            const roles = getUserRoles(u.user_id);
+            return roles.includes('MASTER') || roles.includes('OPS') || userHasPermission(u.user_id, 'manage_verifications');
+          })
+          .map((u) => u.user_id)
+      )
+    );
+    for (const staffId of staffUserIds) {
+      await appendDoc('notifications', {
+        _id: crypto.randomUUID(),
+        notification_id: crypto.randomUUID(),
+        user_id: staffId,
+        channel: 'PUSH',
+        template_code: 'KYC_SUBMITTED',
+        summary: `${partner.display_name} submitted ${docs.length} KYC document(s) for verification review.`,
+        status: 'SENT',
+        sent_at: nowIso,
+      });
+    }
+
+    await writeAudit(
+      userId,
+      'partner_profiles',
+      partnerId,
+      'KYC_SUBMITTED_FOR_REVIEW',
+      { kyc_status: partner.kyc_status },
+      { kyc_status: 'PENDING', kyc_submitted_at: nowIso, doc_count: docs.length }
+    );
+
+    res.json({
+      partner: updated,
+      kyc_status: 'PENDING',
+      kyc_submitted_at: nowIso,
+      tds_info: resolvePartnerTdsInfo(updated),
+      message: 'KYC submitted to Admin Verification Queue for review.',
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to submit KYC for verification.' });
+  }
+});
+
+// ---------- PARTNER ACCOUNT, DIRECT INVENTORY BOOKING & PROJECTED INCOME ----------
+
+function getActiveMandateForProject(projectId: string, db = getDb()) {
+  const mandate =
+    db.commission_mandates.find((m) => m.project_id === projectId && m.status === 'ACTIVE') ||
+    null;
+  const activeVersion = mandate
+    ? db.mandate_versions
+        .filter((mv) => mv.mandate_id === mandate.mandate_id)
+        .sort((a, b) => Number(b.version_no) - Number(a.version_no))
+        .find((mv) => mv.status === 'ACTIVE') || null
+    : null;
+  return { mandate, activeVersion };
+}
+
+function buildTierStatus(partnerId: string) {
+  const tierProgram = getTierProgram();
+  const bookingsCount = getPartnerConfirmedBookings(partnerId);
+  const { current, next, remaining } = resolvePartnerTier(bookingsCount, tierProgram);
+  return {
+    tierProgram,
+    tier: {
+      enabled: tierProgram.enabled,
+      bookings_count: bookingsCount,
+      current_code: current?.code || null,
+      current_name: current?.name || null,
+      current_share_pct: current?.share_pct ? String(current.share_pct) : null,
+      next_code: next?.code || null,
+      next_name: next?.name || null,
+      next_min_bookings: next ? Number(next.min_bookings) : null,
+      remaining_bookings: remaining,
+    },
+    currentTier: current,
+  };
+}
+
+function resolvePartnerTdsInfo(partner: Record<string, any> | null | undefined) {
+  const hasPanRef = Boolean(partner?.pan_ref && String(partner.pan_ref).trim().length >= 5);
+  const hasPanDoc = Boolean(
+    partner &&
+      Array.isArray(partner.kyc_documents) &&
+      partner.kyc_documents.some((d: Record<string, any>) => d?.doc_type === 'PAN_CARD')
+  );
+  const panAttached = hasPanRef || hasPanDoc;
+  const kycApproved = partner?.kyc_status === 'VERIFIED';
+  const eligible5 = panAttached && kycApproved;
+  return {
+    tds_pct: eligible5 ? '5.00' : '20.00',
+    pan_attached: panAttached,
+    kyc_approved: kycApproved,
+    pan_verified_for_5pct: eligible5,
+    reason: eligible5
+      ? 'PAN attached & KYC approved — 5% TDS applies automatically'
+      : !panAttached
+      ? 'PAN card not submitted — 20% TDS applies automatically'
+      : 'PAN submitted & pending approval — 20% TDS applies until approved',
+  };
+}
+
+function computePartnerBookingIncome(
+  booking: Record<string, any>,
+  lead: Record<string, any> | undefined,
+  db = getDb(),
+  precomputedTier?: ReturnType<typeof buildTierStatus>
+) {
+  const lockedMv = lead
+    ? db.mandate_versions.find((v) => v.mandate_version_id === lead.mandate_version_id)
+    : null;
+  const rateType = (lockedMv?.rate_type || lead?.snapshot_rate_type || 'PERCENTAGE') as
+    | 'PERCENTAGE'
+    | 'FIXED'
+    | 'PER_SQYD'
+    | 'PER_UNIT';
+  const rateValue = String(lockedMv?.rate_value || lead?.snapshot_rate_value || '0');
+  const calculationBasis = (lockedMv?.calculation_basis || lead?.snapshot_basis || 'BOOKING_VALUE') as
+    | 'BOOKING_VALUE'
+    | 'AMOUNT_COLLECTED'
+    | 'REGISTERED_VALUE'
+    | 'AREA'
+    | 'UNIT';
+
+  const existingCommission = db.commission_records.find((c) => c.booking_id === booking.booking_id) || null;
+  const partnerId = lead?.partner_id || booking.booked_by_partner_id || '';
+  const partner = partnerId
+    ? db.partner_profiles.find((p) => p.partner_id === partnerId)
+    : null;
+  const tdsPct = resolvePartnerTdsInfo(partner).tds_pct;
+  const tierInfo = precomputedTier || (partnerId ? buildTierStatus(partnerId) : null);
+
+  if (existingCommission) {
+    const partnerAmt = String(existingCommission.partner_amount);
+    const tdsWithheld = pctOf(partnerAmt, tdsPct);
+    const netPartner = subDec(partnerAmt, tdsWithheld);
+    const tierCode = existingCommission.applied_tier_code || tierInfo?.currentTier?.code || null;
+    const tierMatch = tierCode
+      ? tierInfo?.tierProgram.tiers.find((t: any) => t.code === tierCode)
+      : null;
+    return {
+      locked_mandate_version_no: lockedMv?.version_no || null,
+      rate_type: rateType,
+      rate_value: rateValue,
+      calculation_basis: calculationBasis,
+      applied_tier_code: tierCode,
+      applied_tier_name: tierMatch?.name || (tierCode ? String(tierCode) : null),
+      applied_partner_share_pct: String(
+        existingCommission.applied_partner_share_pct ||
+          tierInfo?.currentTier?.share_pct ||
+          lockedMv?.partner_share_pct ||
+          lead?.snapshot_partner_share_pct ||
+          '85.00'
+      ),
+      gross_commission: String(existingCommission.gross_commission),
+      partner_amount: partnerAmt,
+      platform_amount: String(existingCommission.platform_amount),
+      tds_pct: tdsPct,
+      tds_withheld: tdsWithheld,
+      net_partner_payable: netPartner,
+      commission_finalized: true,
+    };
+  }
+
+  let partnerSharePct = String(
+    lockedMv?.partner_share_pct || lead?.snapshot_partner_share_pct || '85.00'
+  );
+  let platformFeePct = String(
+    lockedMv?.platform_fee_pct || lead?.snapshot_platform_fee_pct || '15.00'
+  );
+  let appliedTierCode: string | null = null;
+  let appliedTierName: string | null = null;
+
+  if (tierInfo?.tierProgram.enabled && tierInfo.currentTier?.share_pct) {
+    appliedTierCode = tierInfo.currentTier.code;
+    appliedTierName = tierInfo.currentTier.name;
+    partnerSharePct = String(tierInfo.currentTier.share_pct);
+    platformFeePct = formatDecimal(parseDecimal('100.00') - parseDecimal(partnerSharePct));
+  }
+
+  const snapshot = calculateCommissionSnapshot({
+    rate_type: rateType,
+    rate_value: rateValue,
+    calculation_basis: calculationBasis,
+    partner_share_pct: partnerSharePct,
+    platform_fee_pct: platformFeePct,
+    eligible_base: String(booking.sale_value || '0'),
+    area_sqyd: String(booking.area_sqyd || '1'),
+    units: '1',
+    tds_pct: tdsPct,
+  });
+
+  return {
+    locked_mandate_version_no: lockedMv?.version_no || null,
+    rate_type: rateType,
+    rate_value: rateValue,
+    calculation_basis: calculationBasis,
+    applied_tier_code: appliedTierCode,
+    applied_tier_name: appliedTierName,
+    applied_partner_share_pct: partnerSharePct,
+    gross_commission: snapshot.gross_commission,
+    partner_amount: snapshot.partner_amount,
+    platform_amount: snapshot.platform_amount,
+    tds_pct: tdsPct,
+    tds_withheld: snapshot.tds_withheld,
+    net_partner_payable: snapshot.net_partner_payable,
+    commission_finalized: false,
+  };
+}
+
+apiRouter.get('/partners/me', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const userId = req.auth!.user_id;
+  const user = db.users.find((u) => u.user_id === userId);
+  const partner = db.partner_profiles.find((p) => p.user_id === userId);
+  if (!user || !partner) {
+    res.status(404).json({ error: 'No partner profile found for this account.' });
+    return;
+  }
+
+  const tierStatus = buildTierStatus(partner.partner_id);
+  const partnerLeadIds = new Set(
+    db.leads.filter((l) => l.partner_id === partner.partner_id).map((l) => l.lead_id)
+  );
+
+  const bookings = db.bookings
+    .filter(
+      (b) =>
+        b.status !== 'CANCELLED' &&
+        (partnerLeadIds.has(b.lead_id) || b.booked_by_partner_id === partner.partner_id)
+    )
+    .sort((a, b) => new Date(b.booked_at).getTime() - new Date(a.booked_at).getTime())
+    .map((b) => {
+      const lead = db.leads.find((l) => l.lead_id === b.lead_id);
+      const project = db.projects.find((p) => p.project_id === b.project_id);
+      const customer = lead ? db.customers.find((c) => c.customer_id === lead.customer_id) : null;
+      const paymentStatus: 'PENDING' | 'PAID' =
+        b.payment_status === 'PAID' || b.status === 'SOLD' ? 'PAID' : 'PENDING';
+      let inventoryStatus: 'AVAILABLE' | 'REQUESTED' | 'BOOKED' | 'SOLD' =
+        paymentStatus === 'PAID' || b.status === 'SOLD' ? 'SOLD' : 'BOOKED';
+
+      if (b.inventory_kind === 'PLOT' && b.inventory_id) {
+        const pl = (db.plot_units || []).find((x) => x.plot_id === b.inventory_id);
+        if (pl?.status) inventoryStatus = pl.status;
+      } else if (b.inventory_kind === 'UNIT' && b.inventory_id) {
+        const tu = (db.tower_units || []).find((x) => x.unit_id === b.inventory_id);
+        if (tu?.status) inventoryStatus = tu.status;
+      }
+
+      const income = computePartnerBookingIncome(b, lead, db, tierStatus);
+      const paymentMetrics = resolveBookingPaymentMetrics(b, project);
+
+      return {
+        booking_id: b.booking_id,
+        booking_ref: b.booking_ref,
+        lead_id: b.lead_id,
+        lead_ref: lead?.lead_ref || '',
+        project_id: b.project_id,
+        project_name: project?.project_name || 'Project',
+        project_city: project?.city || '',
+        customer_name: customer?.full_name || 'Client',
+        unit_ref: b.unit_ref,
+        area_sqyd: String(b.area_sqyd || '0.00'),
+        inventory_kind: b.inventory_kind || null,
+        inventory_id: b.inventory_id || null,
+        booked_at: b.booked_at,
+        sale_value: String(b.sale_value || '0.00'),
+        currency: b.currency || 'INR',
+        status: b.status,
+        inventory_status: inventoryStatus,
+        payment_status: paymentStatus,
+        paid_at: b.paid_at || null,
+        ...paymentMetrics,
+        ...income,
+        assigned_managers: project
+          ? resolveAssignedManagersForProject(project.builder_id, project.project_id, db)
+          : [],
+        payment_history: Array.isArray(b.payment_history) ? b.payment_history : [],
+      };
+    });
+
+  const pendingBookings = bookings.filter((b) => b.payment_status !== 'PAID' && b.inventory_status !== 'SOLD');
+  const soldBookings = bookings.filter((b) => b.payment_status === 'PAID' || b.inventory_status === 'SOLD');
+
+  const incomeSummary = {
+    booked_count: pendingBookings.length,
+    sold_count: soldBookings.length,
+    total_sale_value: sumDec(bookings.map((b) => b.sale_value)),
+    projected_pending_partner: sumDec(pendingBookings.map((b) => b.partner_amount)),
+    projected_pending_net: sumDec(pendingBookings.map((b) => b.net_partner_payable)),
+    sold_confirmed_partner: sumDec(soldBookings.map((b) => b.partner_amount)),
+    sold_confirmed_net: sumDec(soldBookings.map((b) => b.net_partner_payable)),
+    total_partner_income: sumDec(bookings.map((b) => b.partner_amount)),
+    total_net_income: sumDec(bookings.map((b) => b.net_partner_payable)),
+  };
+
+  const consentRequests = (db.booking_consent_requests || [])
+    .filter((cr) => cr.partner_id === partner.partner_id)
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+    .map((cr) => {
+      const isExpired =
+        cr.status === 'PENDING' && new Date(cr.expires_at).getTime() < Date.now();
+      return {
+        consent_request_id: cr.consent_request_id,
+        project_id: cr.project_id,
+        project_name: cr.project_name,
+        project_city: cr.project_city || '',
+        inventory_kind: cr.inventory_kind,
+        inventory_id: cr.inventory_id,
+        unit_ref: cr.unit_ref,
+        size_label: cr.size_label,
+        customer_name: cr.customer_name,
+        customer_email: cr.customer_email,
+        status: isExpired ? 'EXPIRED' : cr.status,
+        email_delivery_mode: cr.email_delivery_mode || 'preview',
+        booking_ref: cr.booking_ref || null,
+        created_at: cr.created_at,
+        expires_at: cr.expires_at,
+        confirmed_at: cr.confirmed_at || null,
+        declined_at: cr.declined_at || null,
+        last_sent_at: cr.last_sent_at || cr.created_at,
+      };
+    });
+
+  res.json({
+    user: {
+      user_id: user.user_id,
+      full_name: user.full_name,
+      email: user.email,
+      mobile: user.mobile || null,
+      status: user.status,
+    },
+    partner: {
+      partner_id: partner.partner_id,
+      display_name: partner.display_name,
+      partner_type: partner.partner_type,
+      kyc_status: partner.kyc_status,
+      kyc_submitted_at: partner.kyc_submitted_at || null,
+      pan_ref: partner.pan_ref || null,
+      gst_ref: partner.gst_ref || null,
+      rera_ref: partner.rera_ref || null,
+      referral_code: getPartnerReferralCode(partner),
+      created_at: partner.created_at,
+      kyc_documents: Array.isArray(partner.kyc_documents) ? partner.kyc_documents : [],
+    },
+    tier: tierStatus.tier,
+    tds_info: resolvePartnerTdsInfo(partner),
+    income_summary: incomeSummary,
+    bookings,
+    consent_requests: consentRequests,
+  });
+});
+
+function resolveBookingPaymentMetrics(booking: Record<string, any>, project?: Record<string, any> | null) {
+  const releaseRaw = Number(booking.commission_release_pct ?? project?.commission_release_pct ?? 25);
+  const commission_release_pct = Number.isFinite(releaseRaw)
+    ? Math.max(1, Math.min(100, Math.round(releaseRaw)))
+    : 25;
+  const saleVal = Number(booking.sale_value || 0);
+  const isPaid = booking.payment_status === 'PAID' || booking.status === 'SOLD';
+  const rawPaid = isPaid ? saleVal : Number(booking.client_paid_amount || 0);
+  const safePaid = Number.isFinite(rawPaid) && rawPaid > 0 ? Math.min(saleVal > 0 ? saleVal : rawPaid, rawPaid) : 0;
+  const client_paid_pct =
+    isPaid
+      ? 100
+      : saleVal > 0
+      ? Math.min(100, Math.round((safePaid / saleVal) * 10000) / 100)
+      : 0;
+  const client_paid_amount = formatDecimal(parseDecimal(safePaid.toFixed(2)));
+  const commission_release_eligible = Boolean(
+    booking.commission_release_eligible || client_paid_pct >= commission_release_pct
+  );
+
+  return {
+    commission_release_pct,
+    client_paid_amount,
+    client_paid_pct,
+    commission_release_eligible,
+    commission_release_reached_at: booking.commission_release_reached_at || null,
+  };
+}
+
+apiRouter.get('/partners/commission-alerts', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const partnerId = getPartnerIdForUser(req.auth!.user_id);
+  if (!partnerId) {
+    res.json({ alerts: [] });
+    return;
+  }
+
+  const tierStatus = buildTierStatus(partnerId);
+  const partnerLeadIds = new Set(
+    db.leads.filter((l) => l.partner_id === partnerId).map((l) => l.lead_id)
+  );
+
+  const alerts = db.bookings
+    .filter((b) => {
+      if (b.status === 'CANCELLED') return false;
+      if (!partnerLeadIds.has(b.lead_id) && b.booked_by_partner_id !== partnerId) return false;
+      if (b.commission_release_popup_seen_at) return false;
+      const project = db.projects.find((p) => p.project_id === b.project_id);
+      const metrics = resolveBookingPaymentMetrics(b, project);
+      return metrics.commission_release_eligible;
+    })
+    .sort(
+      (a, b) =>
+        new Date(b.commission_release_reached_at || b.booked_at).getTime() -
+        new Date(a.commission_release_reached_at || a.booked_at).getTime()
+    )
+    .map((b) => {
+      const lead = db.leads.find((l) => l.lead_id === b.lead_id);
+      const project = db.projects.find((p) => p.project_id === b.project_id);
+      const customer = lead ? db.customers.find((c) => c.customer_id === lead.customer_id) : null;
+      const metrics = resolveBookingPaymentMetrics(b, project);
+      const income = computePartnerBookingIncome(b, lead, db, tierStatus);
+      return {
+        booking_id: b.booking_id,
+        booking_ref: b.booking_ref,
+        project_name: project?.project_name || 'Project',
+        project_city: project?.city || '',
+        unit_ref: b.unit_ref,
+        customer_name: customer?.full_name || 'Client',
+        client_paid_amount: metrics.client_paid_amount,
+        sale_value: String(b.sale_value || '0.00'),
+        client_paid_pct: metrics.client_paid_pct,
+        commission_release_pct: metrics.commission_release_pct,
+        partner_amount: income.partner_amount,
+        net_partner_payable: income.net_partner_payable,
+        applied_tier_name: income.applied_tier_name,
+        applied_partner_share_pct: income.applied_partner_share_pct,
+        reached_at: metrics.commission_release_reached_at || b.paid_at || b.booked_at,
+      };
+    });
+
+  res.json({ alerts });
+});
+
+apiRouter.post('/partners/commission-alerts/:bookingId/dismiss', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const partnerId = getPartnerIdForUser(req.auth!.user_id);
+    if (!partnerId) {
+      res.status(403).json({ error: 'Partner account required.' });
+      return;
+    }
+    const booking = db.bookings.find((b) => b.booking_id === req.params.bookingId);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    const lead = db.leads.find((l) => l.lead_id === booking.lead_id);
+    if (lead?.partner_id !== partnerId && booking.booked_by_partner_id !== partnerId) {
+      res.status(403).json({ error: 'Not authorized for this booking.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    await updateDoc(
+      'bookings',
+      (b) => b.booking_id === booking.booking_id,
+      (b) => ({
+        ...b,
+        commission_release_popup_seen_at: nowIso,
+      })
+    );
+    res.json({ dismissed: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to dismiss alert.' });
+  }
+});
+
+apiRouter.patch('/partners/me', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        full_name: z.string().trim().min(2).max(120).optional(),
+        display_name: z.string().trim().min(2).max(120).optional(),
+        mobile: z.string().trim().max(18).optional().or(z.literal('')),
+        partner_type: z.enum(['FREELANCER', 'CONSULTANT', 'DEALER']).optional(),
+        pan_ref: z.string().trim().max(40).optional().or(z.literal('')),
+        gst_ref: z.string().trim().max(40).optional().or(z.literal('')),
+        rera_ref: z.string().trim().max(80).optional().or(z.literal('')),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const userId = req.auth!.user_id;
+    const user = db.users.find((u) => u.user_id === userId);
+    const partner = db.partner_profiles.find((p) => p.user_id === userId);
+    if (!user || !partner) {
+      res.status(404).json({ error: 'No partner profile found for this account.' });
+      return;
+    }
+
+    let nextMobile: string | null = user.mobile || null;
+    if (body.mobile !== undefined) {
+      const cleaned = body.mobile.trim();
+      if (cleaned) {
+        const norm = normalizeMobile(cleaned);
+        if (norm.length < 10) {
+          res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+          return;
+        }
+        const conflict = db.users.find(
+          (u) => u.user_id !== userId && u.mobile && normalizeMobile(u.mobile) === norm
+        );
+        if (conflict) {
+          res.status(409).json({ error: 'Another account already uses this mobile number.' });
+          return;
+        }
+        nextMobile = cleaned;
+      } else {
+        nextMobile = null;
+      }
+    }
+
+    const updatedUser = await updateDoc(
+      'users',
+      (u) => u.user_id === userId,
+      (u) => ({
+        ...u,
+        full_name: body.full_name ?? u.full_name,
+        mobile: nextMobile,
+      })
+    );
+
+    const updatedPartner = await updateDoc(
+      'partner_profiles',
+      (p) => p.partner_id === partner.partner_id,
+      (p) => ({
+        ...p,
+        display_name: body.display_name ?? body.full_name ?? p.display_name,
+        partner_type: body.partner_type ?? p.partner_type,
+        pan_ref: body.pan_ref !== undefined ? (body.pan_ref.trim().toUpperCase() || null) : p.pan_ref,
+        gst_ref: body.gst_ref !== undefined ? (body.gst_ref.trim().toUpperCase() || null) : p.gst_ref,
+        rera_ref: body.rera_ref !== undefined ? (body.rera_ref.trim() || null) : p.rera_ref,
+      })
+    );
+
+    await writeAudit(
+      userId,
+      'partner_profiles',
+      partner.partner_id,
+      'PARTNER_PROFILE_UPDATED',
+      {
+        full_name: user.full_name,
+        mobile: user.mobile || null,
+        display_name: partner.display_name,
+        partner_type: partner.partner_type,
+        pan_ref: partner.pan_ref || null,
+        gst_ref: partner.gst_ref || null,
+        rera_ref: partner.rera_ref || null,
+      },
+      {
+        full_name: updatedUser?.full_name,
+        mobile: updatedUser?.mobile || null,
+        display_name: updatedPartner?.display_name,
+        partner_type: updatedPartner?.partner_type,
+        pan_ref: updatedPartner?.pan_ref || null,
+        gst_ref: updatedPartner?.gst_ref || null,
+        rera_ref: updatedPartner?.rera_ref || null,
+      }
+    );
+
+    res.json({
+      user: {
+        user_id: updatedUser?.user_id,
+        full_name: updatedUser?.full_name,
+        email: updatedUser?.email,
+        mobile: updatedUser?.mobile || null,
+        status: updatedUser?.status,
+      },
+      partner: updatedPartner,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update partner profile.' });
+  }
+});
+
+function hashConsentToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function buildConsentBaseUrl(req: AuthedRequest): string {
+  if (env.appUrl) return env.appUrl;
+  const protoHeader = req.get('x-forwarded-proto');
+  const proto = protoHeader ? protoHeader.split(',')[0].trim() : req.protocol || 'http';
+  const host = req.get('x-forwarded-host') || req.get('host') || `localhost:${env.port}`;
+  return `${proto}://${host}`;
+}
+
+function buildInventorySizeLabel(kind: 'PLOT' | 'UNIT', item: Record<string, any>): string {
+  if (kind === 'PLOT') {
+    return `${Number(item.size_sqyd)} sq yd`;
+  }
+  const area = String(item.area_sqft || '').trim();
+  return area || `${item.phase} · ${item.tower} · ${item.unit_no}`;
+}
+
+apiRouter.post('/partners/book-inventory', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        inventory_kind: z.enum(['PLOT', 'UNIT']),
+        inventory_id: z.string().min(1),
+        customer_name: z.string().trim().min(2).max(120),
+        customer_mobile: z.string().trim().min(10).max(18),
+        customer_email: z.string().trim().email('Please enter a valid customer email address.').max(160),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const userId = req.auth!.user_id;
+    const partnerId = getPartnerIdForUser(userId);
+    if (!partnerId) {
+      res.status(403).json({ error: 'Only registered partner accounts can request inventory bookings.' });
+      return;
+    }
+
+    const isPlot = body.inventory_kind === 'PLOT';
+    const item = isPlot
+      ? (db.plot_units || []).find((pl) => pl.plot_id === body.inventory_id)
+      : (db.tower_units || []).find((tu) => tu.unit_id === body.inventory_id);
+
+    if (!item) {
+      res.status(404).json({ error: isPlot ? 'Plot not found.' : 'Unit not found.' });
+      return;
+    }
+    if (item.status !== 'AVAILABLE') {
+      res.status(409).json({
+        error: `This ${isPlot ? 'plot' : 'unit'} is no longer available (current status: ${item.status}).`,
+      });
+      return;
+    }
+
+    const project = db.projects.find((p) => p.project_id === item.project_id);
+    if (!project || !isProjectPubliclyLive(project, db)) {
+      res.status(409).json({
+        error: 'Bookings are allowed only on approved live projects from verified builders.',
+      });
+      return;
+    }
+
+    const { mandate, activeVersion } = getActiveMandateForProject(project.project_id, db);
+    if (!mandate || !activeVersion) {
+      res.status(409).json({
+        error: 'No active commission mandate is configured for this project yet.',
+      });
+      return;
+    }
+
+    // Verify authoritative pricing exists server-side (never sent to customer in consent email!)
+    let areaSqyd = '0.00';
+    let unitRef = '';
+    if (isPlot) {
+      if (!project.price_per_sqyd || parseDecimal(project.price_per_sqyd) <= 0n) {
+        res.status(409).json({
+          error: 'The builder has not set a price per sq yd for this plotting project yet.',
+        });
+        return;
+      }
+      areaSqyd = formatDecimal(parseDecimal(item.size_sqyd));
+      unitRef = `Plot ${item.plot_no}`;
+    } else {
+      if (!item.selling_price || parseDecimal(item.selling_price) <= 0n) {
+        res.status(409).json({
+          error: 'The builder has not set a selling price for this unit yet.',
+        });
+        return;
+      }
+      unitRef = `${item.phase} · ${item.tower} · ${item.unit_no}`;
+    }
+
+    const sizeLabel = buildInventorySizeLabel(body.inventory_kind, item);
+    const emailNorm = normalizeEmail(body.customer_email);
+    const nowIso = new Date().toISOString();
+    const expiresAtIso = new Date(Date.now() + 72 * 3_600_000).toISOString();
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashConsentToken(rawToken);
+    const consentUrl = `${buildConsentBaseUrl(req)}/?consent=${rawToken}`;
+
+    const emailResult = await sendBookingConsentEmail({
+      to: emailNorm,
+      customerName: body.customer_name,
+      projectName: project.project_name,
+      unitRef,
+      sizeLabel,
+      consentUrl,
+      expiresAtIso,
+    });
+
+    const requestId = crypto.randomUUID();
+    const consentDoc = await appendDoc('booking_consent_requests', {
+      _id: requestId,
+      consent_request_id: requestId,
+      token_hash: tokenHash,
+      partner_id: partnerId,
+      partner_user_id: userId,
+      project_id: project.project_id,
+      project_name: project.project_name,
+      project_city: project.city || '',
+      inventory_kind: body.inventory_kind,
+      inventory_id: body.inventory_id,
+      unit_ref: unitRef,
+      size_label: sizeLabel,
+      area_sqyd: areaSqyd,
+      customer_name: body.customer_name,
+      customer_mobile: body.customer_mobile,
+      customer_email: emailNorm,
+      status: 'PENDING',
+      email_delivery_mode: emailResult.mode,
+      booking_id: null,
+      booking_ref: null,
+      created_at: nowIso,
+      expires_at: expiresAtIso,
+      confirmed_at: null,
+      declined_at: null,
+      last_sent_at: nowIso,
+    });
+
+    await appendDoc('notifications', {
+      _id: crypto.randomUUID(),
+      notification_id: crypto.randomUUID(),
+      user_id: userId,
+      channel: 'EMAIL',
+      template_code: 'BOOKING_CONSENT_SENT',
+      summary: `Consent form prepared for ${emailNorm} (${project.project_name} · ${unitRef} · ${sizeLabel}). Inventory will be booked once customer confirms.`,
+      status: emailResult.delivered ? 'SENT' : 'QUEUED',
+      sent_at: nowIso,
+    });
+
+    await writeAudit(userId, 'booking_consent_requests', requestId, 'BOOKING_CONSENT_REQUESTED', null, {
+      project_id: project.project_id,
+      inventory_kind: body.inventory_kind,
+      inventory_id: body.inventory_id,
+      unit_ref: unitRef,
+      size_label: sizeLabel,
+      customer_email: emailNorm,
+      email_delivery_mode: emailResult.mode,
+    });
+
+    res.status(201).json({
+      consent_request: {
+        consent_request_id: consentDoc.consent_request_id,
+        project_name: consentDoc.project_name,
+        project_city: consentDoc.project_city,
+        unit_ref: consentDoc.unit_ref,
+        size_label: consentDoc.size_label,
+        customer_name: consentDoc.customer_name,
+        customer_email: consentDoc.customer_email,
+        status: consentDoc.status,
+        expires_at: consentDoc.expires_at,
+        email_delivery_mode: emailResult.mode,
+      },
+      email_delivered: emailResult.delivered,
+      email_mode: emailResult.mode,
+      email_error: emailResult.error || null,
+      consent_url: emailResult.mode === 'preview' ? consentUrl : null,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to send booking consent form.' });
+  }
+});
+
+apiRouter.post('/partners/consent-requests/:id/resend', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const userId = req.auth!.user_id;
+    const partnerId = getPartnerIdForUser(userId);
+    const existing = (db.booking_consent_requests || []).find(
+      (cr) => cr.consent_request_id === req.params.id
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Consent request not found.' });
+      return;
+    }
+    if (existing.partner_id !== partnerId && existing.partner_user_id !== userId) {
+      res.status(403).json({ error: 'You can only resend your own consent requests.' });
+      return;
+    }
+    if (existing.status !== 'PENDING') {
+      res.status(409).json({ error: `This consent request is already ${existing.status.toLowerCase()}.` });
+      return;
+    }
+
+    const item =
+      existing.inventory_kind === 'PLOT'
+        ? (db.plot_units || []).find((pl) => pl.plot_id === existing.inventory_id)
+        : (db.tower_units || []).find((tu) => tu.unit_id === existing.inventory_id);
+    if (!item || item.status !== 'AVAILABLE') {
+      res.status(409).json({ error: 'This inventory is no longer available.' });
+      return;
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashConsentToken(rawToken);
+    const nowIso = new Date().toISOString();
+    const expiresAtIso = new Date(Date.now() + 72 * 3_600_000).toISOString();
+    const consentUrl = `${buildConsentBaseUrl(req)}/?consent=${rawToken}`;
+
+    const emailResult = await sendBookingConsentEmail({
+      to: existing.customer_email,
+      customerName: existing.customer_name,
+      projectName: existing.project_name,
+      unitRef: existing.unit_ref,
+      sizeLabel: existing.size_label,
+      consentUrl,
+      expiresAtIso,
+    });
+
+    await updateDoc(
+      'booking_consent_requests',
+      (cr) => cr.consent_request_id === existing.consent_request_id,
+      (cr) => ({
+        ...cr,
+        token_hash: tokenHash,
+        expires_at: expiresAtIso,
+        last_sent_at: nowIso,
+        email_delivery_mode: emailResult.mode,
+      })
+    );
+
+    res.json({
+      resent: true,
+      email_delivered: emailResult.delivered,
+      email_mode: emailResult.mode,
+      email_error: emailResult.error || null,
+      consent_url: emailResult.mode === 'preview' ? consentUrl : null,
+      expires_at: expiresAtIso,
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to resend consent form.' });
+  }
+});
+
+// Public tokenized customer consent endpoints — strictly ZERO price, rate, or commission fields!
+apiRouter.get('/booking-consents/:token', (req, res) => {
+  const rawToken = String(req.params.token || '').trim();
+  if (rawToken.length < 32) {
+    res.status(400).json({ error: 'Invalid consent link.' });
+    return;
+  }
+  const tokenHash = hashConsentToken(rawToken);
+  const db = getDb();
+  const cr = (db.booking_consent_requests || []).find((x) => x.token_hash === tokenHash);
+  if (!cr) {
+    res.status(404).json({ error: 'This booking consent link is invalid or has been replaced by a newer email.' });
+    return;
+  }
+
+  const isExpired = cr.status === 'PENDING' && new Date(cr.expires_at).getTime() < Date.now();
+  const item =
+    cr.inventory_kind === 'PLOT'
+      ? (db.plot_units || []).find((pl) => pl.plot_id === cr.inventory_id)
+      : (db.tower_units || []).find((tu) => tu.unit_id === cr.inventory_id);
+
+  res.json({
+    project_name: cr.project_name,
+    project_city: cr.project_city || '',
+    unit_ref: cr.unit_ref,
+    size_label: cr.size_label,
+    customer_name: cr.customer_name,
+    status: isExpired ? 'EXPIRED' : cr.status,
+    expires_at: cr.expires_at,
+    confirmed_at: cr.confirmed_at || null,
+    declined_at: cr.declined_at || null,
+    booking_ref: cr.booking_ref || null,
+    inventory_available: Boolean(item && item.status === 'AVAILABLE'),
+  });
+});
+
+apiRouter.post('/booking-consents/:token/confirm', async (req, res) => {
+  try {
+    const rawToken = String(req.params.token || '').trim();
+    if (rawToken.length < 32) {
+      res.status(400).json({ error: 'Invalid consent link.' });
+      return;
+    }
+    const tokenHash = hashConsentToken(rawToken);
+    const db = getDb();
+    const cr = (db.booking_consent_requests || []).find((x) => x.token_hash === tokenHash);
+    if (!cr) {
+      res.status(404).json({ error: 'Consent request not found or link has been replaced.' });
+      return;
+    }
+    if (cr.status === 'CONFIRMED') {
+      res.json({
+        confirmed: true,
+        already_confirmed: true,
+        booking_ref: cr.booking_ref,
+        project_name: cr.project_name,
+        unit_ref: cr.unit_ref,
+        size_label: cr.size_label,
+        status: 'BOOKED',
+        confirmed_at: cr.confirmed_at,
+      });
+      return;
+    }
+    if (cr.status === 'DECLINED') {
+      res.status(409).json({ error: 'This booking consent request was already declined.' });
+      return;
+    }
+    if (new Date(cr.expires_at).getTime() < Date.now()) {
+      await updateDoc(
+        'booking_consent_requests',
+        (x) => x.consent_request_id === cr.consent_request_id,
+        (x) => ({ ...x, status: 'EXPIRED' })
+      );
+      res.status(410).json({ error: 'This consent link has expired. Please ask your partner to resend it.' });
+      return;
+    }
+
+    const isPlot = cr.inventory_kind === 'PLOT';
+    const item = isPlot
+      ? (db.plot_units || []).find((pl) => pl.plot_id === cr.inventory_id)
+      : (db.tower_units || []).find((tu) => tu.unit_id === cr.inventory_id);
+
+    if (!item || item.status !== 'AVAILABLE') {
+      res.status(409).json({
+        error: `Sorry, ${cr.unit_ref} is no longer available for booking.`,
+      });
+      return;
+    }
+
+    const project = db.projects.find((p) => p.project_id === cr.project_id);
+    if (!project || !isProjectPubliclyLive(project, db)) {
+      res.status(409).json({
+        error: 'This project is currently not open for bookings.',
+      });
+      return;
+    }
+
+    const { mandate, activeVersion } = getActiveMandateForProject(project.project_id, db);
+    if (!mandate || !activeVersion) {
+      res.status(409).json({
+        error: 'This project mandate is currently unavailable. Please contact info@dealkarta.com.',
+      });
+      return;
+    }
+
+    // Compute authoritative sale value server-side for internal booking/commission ledger (never returned to customer)
+    let saleValue = '0.00';
+    let areaSqyd = '0.00';
+    if (isPlot) {
+      if (!project.price_per_sqyd || parseDecimal(project.price_per_sqyd) <= 0n) {
+        res.status(409).json({ error: 'Project pricing is currently unavailable. Please contact support.' });
+        return;
+      }
+      areaSqyd = formatDecimal(parseDecimal(item.size_sqyd));
+      saleValue = mulDec(String(item.size_sqyd), String(project.price_per_sqyd));
+    } else {
+      if (!item.selling_price || parseDecimal(item.selling_price) <= 0n) {
+        res.status(409).json({ error: 'Unit pricing is currently unavailable. Please contact support.' });
+        return;
+      }
+      saleValue = formatDecimal(parseDecimal(item.selling_price));
+    }
+
+    const nowIso = new Date().toISOString();
+    const mobileNorm = normalizeMobile(cr.customer_mobile);
+    const emailNorm = normalizeEmail(cr.customer_email);
+
+    let customer = db.customers.find((c) => c.mobile_normalized === mobileNorm);
+    if (!customer) {
+      const custId = crypto.randomUUID();
+      customer = await appendDoc('customers', {
+        _id: custId,
+        customer_id: custId,
+        full_name: cr.customer_name,
+        mobile_normalized: mobileNorm,
+        email_normalized: emailNorm,
+        created_at: nowIso,
+      });
+    }
+
+    const agencyMembership = db.agency_members.find((m) => m.user_id === cr.partner_user_id);
+    const leadId = crypto.randomUUID();
+    const leadRef = generateRef('PNX');
+    const protectionExpires = new Date(
+      Date.now() + Number(activeVersion.protection_days || 45) * 86_400_000
+    ).toISOString();
+
+    const lead = await appendDoc('leads', {
+      _id: leadId,
+      lead_id: leadId,
+      lead_ref: leadRef,
+      customer_id: customer!.customer_id,
+      project_id: project.project_id,
+      partner_id: cr.partner_id,
+      agency_id: agencyMembership?.agency_id || null,
+      mandate_version_id: activeVersion.mandate_version_id,
+      route: mandate.route,
+      snapshot_rate_type: activeVersion.rate_type,
+      snapshot_rate_value: String(activeVersion.rate_value),
+      snapshot_basis: activeVersion.calculation_basis,
+      snapshot_partner_share_pct: String(activeVersion.partner_share_pct),
+      snapshot_platform_fee_pct: String(activeVersion.platform_fee_pct),
+      snapshot_trigger_code: activeVersion.trigger_code,
+      submitted_at: nowIso,
+      protection_expires_at: protectionExpires,
+      status: 'BOOKED',
+      budget_estimate: saleValue,
+      unit_interest: cr.unit_ref,
+    });
+
+    await appendDoc('customer_consents', {
+      _id: crypto.randomUUID(),
+      consent_id: crypto.randomUUID(),
+      customer_id: customer!.customer_id,
+      lead_id: leadId,
+      purpose: 'Email-verified booking consent (project and size confirmed, pricing excluded)',
+      notice_version: 'DPDP-2026.2',
+      status: 'GRANTED',
+      captured_at: nowIso,
+      source: 'CUSTOMER_EMAIL_CONSENT',
+    });
+
+    const bookingId = crypto.randomUUID();
+    const bookingRef = generateRef('BKG');
+    const booking = await appendDoc('bookings', {
+      _id: bookingId,
+      booking_id: bookingId,
+      lead_id: leadId,
+      project_id: project.project_id,
+      unit_ref: cr.unit_ref,
+      booking_ref: bookingRef,
+      area_sqyd: areaSqyd,
+      booked_at: nowIso,
+      sale_value: saleValue,
+      currency: 'INR',
+      status: 'CONFIRMED',
+      inventory_kind: cr.inventory_kind,
+      inventory_id: cr.inventory_id,
+      booked_by_partner_id: cr.partner_id,
+      payment_status: 'PENDING',
+      paid_at: null,
+      commission_release_pct: Number(project.commission_release_pct ?? 25),
+      client_paid_amount: '0.00',
+      commission_release_eligible: false,
+      commission_release_reached_at: null,
+      commission_release_popup_seen_at: null,
+      payment_history: [],
+    });
+
+    if (isPlot) {
+      await updateDoc(
+        'plot_units',
+        (pl) => pl.plot_id === cr.inventory_id,
+        (pl) => ({
+          ...pl,
+          status: 'BOOKED',
+          booked_by_partner_id: cr.partner_id,
+          booking_id: bookingId,
+          updated_at: nowIso,
+        })
+      );
+    } else {
+      await updateDoc(
+        'tower_units',
+        (tu) => tu.unit_id === cr.inventory_id,
+        (tu) => ({
+          ...tu,
+          status: 'BOOKED',
+          booked_by_partner_id: cr.partner_id,
+          booking_id: bookingId,
+          updated_at: nowIso,
+        })
+      );
+    }
+
+    await updateDoc(
+      'booking_consent_requests',
+      (x) => x.consent_request_id === cr.consent_request_id,
+      (x) => ({
+        ...x,
+        status: 'CONFIRMED',
+        confirmed_at: nowIso,
+        booking_id: bookingId,
+        booking_ref: bookingRef,
+      })
+    );
+
+    await appendDoc('lead_events', {
+      _id: crypto.randomUUID(),
+      event_id: crypto.randomUUID(),
+      lead_id: leadId,
+      actor_user_id: customer!.customer_id,
+      event_type: 'BOOKED',
+      from_status: 'CONSENT_PENDING',
+      to_status: 'BOOKED',
+      note: `Customer confirmed email consent for ${cr.unit_ref} (${cr.size_label}). Booking ${bookingRef} is now live everywhere.`,
+      created_at: nowIso,
+    });
+
+    const tierStatus = buildTierStatus(cr.partner_id);
+    const currentDb = getDb();
+    const income = computePartnerBookingIncome(booking, lead, currentDb, tierStatus);
+    const assignedManagers = resolveAssignedManagersForProject(
+      project.builder_id,
+      project.project_id,
+      currentDb
+    );
+    const managerSummary =
+      assignedManagers.length > 0
+        ? ` Assigned manager(s): ${assignedManagers.map((m) => `${m.full_name} (${m.mobile})`).join(', ')}.`
+        : '';
+
+    await appendDoc('notifications', {
+      _id: crypto.randomUUID(),
+      notification_id: crypto.randomUUID(),
+      user_id: cr.partner_user_id,
+      channel: 'PUSH',
+      template_code: 'CUSTOMER_CONSENT_CONFIRMED',
+      summary: `${cr.customer_name} confirmed consent for ${cr.unit_ref} at ${cr.project_name} (${bookingRef}). Projected earnings: INR ${income.partner_amount}.${managerSummary}`,
+      status: 'SENT',
+      sent_at: nowIso,
+    });
+
+    await writeAudit(customer!.customer_id, 'bookings', bookingId, 'CUSTOMER_CONSENT_CONFIRMED_BOOKED', null, {
+      consent_request_id: cr.consent_request_id,
+      booking_ref: bookingRef,
+      project_id: project.project_id,
+      inventory_kind: cr.inventory_kind,
+      inventory_id: cr.inventory_id,
+      partner_id: cr.partner_id,
+    });
+
+    // Response strictly excludes any price / rate / commission data
+    res.json({
+      confirmed: true,
+      booking_ref: bookingRef,
+      project_name: cr.project_name,
+      unit_ref: cr.unit_ref,
+      size_label: cr.size_label,
+      status: 'BOOKED',
+      confirmed_at: nowIso,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Unable to confirm booking consent.' });
+  }
+});
+
+apiRouter.post('/booking-consents/:token/decline', async (req, res) => {
+  try {
+    const rawToken = String(req.params.token || '').trim();
+    if (rawToken.length < 32) {
+      res.status(400).json({ error: 'Invalid consent link.' });
+      return;
+    }
+    const tokenHash = hashConsentToken(rawToken);
+    const db = getDb();
+    const cr = (db.booking_consent_requests || []).find((x) => x.token_hash === tokenHash);
+    if (!cr) {
+      res.status(404).json({ error: 'Consent request not found.' });
+      return;
+    }
+    if (cr.status === 'CONFIRMED') {
+      res.status(409).json({ error: 'This booking consent has already been confirmed.' });
+      return;
+    }
+    if (cr.status === 'DECLINED') {
+      res.json({ declined: true, status: 'DECLINED', declined_at: cr.declined_at });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    await updateDoc(
+      'booking_consent_requests',
+      (x) => x.consent_request_id === cr.consent_request_id,
+      (x) => ({ ...x, status: 'DECLINED', declined_at: nowIso })
+    );
+
+    await appendDoc('notifications', {
+      _id: crypto.randomUUID(),
+      notification_id: crypto.randomUUID(),
+      user_id: cr.partner_user_id,
+      channel: 'PUSH',
+      template_code: 'CUSTOMER_CONSENT_DECLINED',
+      summary: `${cr.customer_name} declined the consent form for ${cr.unit_ref} at ${cr.project_name}. The inventory remains Available.`,
+      status: 'SENT',
+      sent_at: nowIso,
+    });
+
+    await writeAudit(cr.customer_email, 'booking_consent_requests', cr.consent_request_id, 'CUSTOMER_CONSENT_DECLINED', { status: cr.status }, { status: 'DECLINED' });
+
+    res.json({ declined: true, status: 'DECLINED', declined_at: nowIso });
+  } catch {
+    res.status(500).json({ error: 'Unable to decline booking consent.' });
+  }
 });
 
 apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', 'BUILDER'), async (req: AuthedRequest, res) => {
@@ -1595,7 +3736,26 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
         rera_ref: z.string().trim().min(4).max(100),
         summary: z.string().trim().max(400).optional(),
         cover_image_url: z.string().trim().max(300).optional(),
+        photo_urls: z
+          .array(
+            z.object({
+              url: z.string().trim().min(1).max(300),
+              title: z.string().trim().max(120).optional(),
+            })
+          )
+          .max(12)
+          .optional(),
+        brochure: z
+          .object({
+            url: z.string().trim().min(1).max(300),
+            title: z.string().trim().max(120).optional(),
+          })
+          .optional()
+          .nullable(),
         price_per_sqyd: decimalString.optional().or(z.literal('')),
+        mrp_per_sqyd: decimalString.optional().or(z.literal('')),
+        freelancer_rate_per_sqyd: decimalString.optional().or(z.literal('')),
+        commission_release_pct: z.coerce.number().int().min(1).max(100).default(25),
         route: z.enum(['DIRECT_BUILDER', 'PLATFORM_MEDIATED']).default('PLATFORM_MEDIATED'),
         rate_type: z.enum(['PERCENTAGE', 'FIXED', 'PER_SQYD', 'PER_UNIT']).default('PERCENTAGE'),
         rate_value: decimalString.default('3.00'),
@@ -1612,6 +3772,17 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
     }
     if (body.cover_image_url && !isSafeMediaUrl(body.cover_image_url)) {
       res.status(400).json({ error: 'Invalid cover image URL scheme.' });
+      return;
+    }
+    const uploadedPhotos = body.photo_urls || [];
+    for (const ph of uploadedPhotos) {
+      if (!isSafeMediaUrl(ph.url)) {
+        res.status(400).json({ error: 'Invalid project picture URL.' });
+        return;
+      }
+    }
+    if (body.brochure && !isSafeMediaUrl(body.brochure.url)) {
+      res.status(400).json({ error: 'Invalid project brochure URL.' });
       return;
     }
 
@@ -1631,6 +3802,31 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
     if (sharePctVal <= 0n || sharePctVal > parseDecimal('100.00')) {
       res.status(400).json({ error: 'Partner share percentage must be between 0 and 100.' });
       return;
+    }
+
+    const mrpRawCreate = body.mrp_per_sqyd?.trim() || body.price_per_sqyd?.trim() || '';
+    const freeRawCreate = body.freelancer_rate_per_sqyd?.trim() || '';
+    let effectiveRateType = body.rate_type;
+    let effectiveRateValue = formatDecimal(parseDecimal(body.rate_value));
+    let effectiveCalcBasis =
+      body.rate_type === 'FIXED' ? 'UNIT' : body.rate_type === 'PER_SQYD' ? 'AREA' : 'BOOKING_VALUE';
+
+    if (body.category === 'PLOTS' && mrpRawCreate && freeRawCreate) {
+      const mrpDec = parseDecimal(mrpRawCreate);
+      const freeDec = parseDecimal(freeRawCreate);
+      if (mrpDec <= 0n || freeDec <= 0n) {
+        res.status(400).json({ error: 'MRP and freelancer rate per sq yd must be greater than zero.' });
+        return;
+      }
+      if (mrpDec <= freeDec) {
+        res.status(400).json({
+          error: 'MRP per sq yd must be greater than the freelancer rate per sq yd.',
+        });
+        return;
+      }
+      effectiveRateType = 'PER_SQYD';
+      effectiveCalcBasis = 'AREA';
+      effectiveRateValue = formatDecimal(mrpDec - freeDec);
     }
 
     const projectId = crypto.randomUUID();
@@ -1654,7 +3850,9 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
       });
     }
 
-    const initialStatus = autoApprove ? 'ACTIVE' : 'PENDING_APPROVAL';
+    const canGoLiveNow = autoApprove && builder.verification_status === 'VERIFIED';
+    const initialStatus = canGoLiveNow ? 'ACTIVE' : 'PENDING_APPROVAL';
+    const nowIso = new Date().toISOString();
 
     const project = await appendDoc('projects', {
       _id: projectId,
@@ -1670,19 +3868,71 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
       address: body.address,
       rera_ref: body.rera_ref,
       cover_image_url:
-        body.cover_image_url || '/src/assets/images/hero_skyline_towers_1798364279436.jpg',
+        body.cover_image_url ||
+        uploadedPhotos[0]?.url ||
+        '/src/assets/images/hero_skyline_towers_1798364279436.jpg',
       summary: body.summary || '',
-      price_per_sqyd:
-        body.price_per_sqyd && body.price_per_sqyd.trim()
-          ? formatDecimal(parseDecimal(body.price_per_sqyd))
+      price_per_sqyd: (() => {
+        const mrpRaw = body.mrp_per_sqyd?.trim() || body.price_per_sqyd?.trim() || '';
+        return mrpRaw ? formatDecimal(parseDecimal(mrpRaw)) : null;
+      })(),
+      mrp_per_sqyd: (() => {
+        const mrpRaw = body.mrp_per_sqyd?.trim() || body.price_per_sqyd?.trim() || '';
+        return mrpRaw ? formatDecimal(parseDecimal(mrpRaw)) : null;
+      })(),
+      freelancer_rate_per_sqyd:
+        body.freelancer_rate_per_sqyd && body.freelancer_rate_per_sqyd.trim()
+          ? formatDecimal(parseDecimal(body.freelancer_rate_per_sqyd))
           : null,
+      commission_release_pct: Number(body.commission_release_pct || 25),
       status: initialStatus,
       submitted_by: req.auth!.user_id,
-      approved_by: autoApprove ? req.auth!.user_id : null,
-      approved_at: autoApprove ? new Date().toISOString() : null,
+      approved_by: canGoLiveNow ? req.auth!.user_id : null,
+      approved_at: canGoLiveNow ? nowIso : null,
       approval_note: '',
-      created_at: new Date().toISOString(),
+      approval_checklist: canGoLiveNow
+        ? {
+            agreement_signed: true,
+            brochure_uploaded: Boolean(body.brochure),
+            payment_done: true,
+            checked_by: req.auth!.user_id,
+            checked_at: nowIso,
+          }
+        : null,
+      created_at: nowIso,
     });
+
+    for (let i = 0; i < uploadedPhotos.length; i += 1) {
+      const ph = uploadedPhotos[i];
+      const mediaId = crypto.randomUUID();
+      await appendDoc('project_media', {
+        _id: mediaId,
+        media_id: mediaId,
+        project_id: projectId,
+        media_type: 'PHOTO',
+        title: ph.title || `Project photo ${i + 1}`,
+        storage_key: ph.url,
+        asset_url: ph.url,
+        approval_status: canGoLiveNow ? 'APPROVED' : 'PENDING',
+        valid_until: '2028-12-31',
+        created_at: nowIso,
+      });
+    }
+    if (body.brochure) {
+      const mediaId = crypto.randomUUID();
+      await appendDoc('project_media', {
+        _id: mediaId,
+        media_id: mediaId,
+        project_id: projectId,
+        media_type: 'BROCHURE',
+        title: body.brochure.title || `${body.project_name} Brochure`,
+        storage_key: body.brochure.url,
+        asset_url: body.brochure.url,
+        approval_status: canGoLiveNow ? 'APPROVED' : 'PENDING',
+        valid_until: '2028-12-31',
+        created_at: nowIso,
+      });
+    }
 
     await appendDoc('commission_mandates', {
       _id: mandateId,
@@ -1699,33 +3949,35 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
       mandate_version_id: versionId,
       mandate_id: mandateId,
       version_no: 1,
-      rate_type: body.rate_type,
-      rate_value: formatDecimal(parseDecimal(body.rate_value)),
-      calculation_basis: body.rate_type === 'FIXED' ? 'UNIT' : body.rate_type === 'PER_SQYD' ? 'AREA' : 'BOOKING_VALUE',
+      rate_type: effectiveRateType,
+      rate_value: effectiveRateValue,
+      calculation_basis: effectiveCalcBasis,
       partner_share_pct: formatDecimal(parseDecimal(body.partner_share_pct)),
       platform_fee_pct: platformPct,
       tds_pct: '5.00',
       trigger_code: 'BOOKING',
       protection_days: body.protection_days,
-      effective_from: new Date().toISOString(),
+      effective_from: nowIso,
       effective_to: null,
       status: 'ACTIVE',
       approved_by: req.auth!.user_id,
       note: 'Initial mandate version on project onboarding',
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
     });
 
     await writeAudit(
       req.auth!.user_id,
       'projects',
       projectId,
-      autoApprove ? 'PROJECT_CREATED_LIVE' : 'PROJECT_SUBMITTED_FOR_APPROVAL',
+      canGoLiveNow ? 'PROJECT_CREATED_LIVE' : 'PROJECT_SUBMITTED_FOR_APPROVAL',
       null,
       {
         project_name: body.project_name,
         rera_ref: body.rera_ref,
         status: initialStatus,
         mandate_version_id: versionId,
+        photos_uploaded: uploadedPhotos.length,
+        brochure_uploaded: Boolean(body.brochure),
       }
     );
 
@@ -1757,6 +4009,7 @@ apiRouter.post('/projects/:id/approval', requireAuth, async (req: AuthedRequest,
       .object({
         status: z.enum(['ACTIVE', 'REJECTED']),
         note: z.string().trim().max(300).optional(),
+        checklist: approvalChecklistSchema.optional(),
       })
       .parse(req.body);
 
@@ -1767,7 +4020,35 @@ apiRouter.post('/projects/:id/approval', requireAuth, async (req: AuthedRequest,
       return;
     }
 
+    if (body.status === 'ACTIVE') {
+      const builder = db.builders.find((b) => b.builder_id === project.builder_id);
+      if (!builder || builder.verification_status !== 'VERIFIED') {
+        res.status(409).json({
+          error: 'Verify the builder organisation first before approving this project live.',
+        });
+        return;
+      }
+      const cl = body.checklist;
+      if (!cl || !cl.agreement_signed || !cl.brochure_uploaded || !cl.payment_done) {
+        res.status(400).json({
+          error:
+            'Please check Agreement signed, Brochure uploaded, and Payment done before approving this project live.',
+        });
+        return;
+      }
+    }
+
     const nowIso = new Date().toISOString();
+    const checklistPayload = body.checklist
+      ? {
+          agreement_signed: Boolean(body.checklist.agreement_signed),
+          brochure_uploaded: Boolean(body.checklist.brochure_uploaded),
+          payment_done: Boolean(body.checklist.payment_done),
+          checked_by: userId,
+          checked_at: nowIso,
+        }
+      : project.approval_checklist || null;
+
     const updated = await updateDoc(
       'projects',
       (p) => p.project_id === project.project_id,
@@ -1777,8 +4058,19 @@ apiRouter.post('/projects/:id/approval', requireAuth, async (req: AuthedRequest,
         approved_by: userId,
         approved_at: nowIso,
         approval_note: body.note || '',
+        approval_checklist: checklistPayload,
       })
     );
+
+    // Sync project media approval status with the project decision
+    const projectMediaRows = db.project_media.filter((m) => m.project_id === project.project_id);
+    if (projectMediaRows.length > 0) {
+      const nextMediaStatus = body.status === 'ACTIVE' ? 'APPROVED' : 'REJECTED';
+      for (const m of projectMediaRows) {
+        m.approval_status = nextMediaStatus;
+      }
+      await saveCollections('project_media');
+    }
 
     await writeAudit(
       userId,
@@ -1786,7 +4078,7 @@ apiRouter.post('/projects/:id/approval', requireAuth, async (req: AuthedRequest,
       project.project_id,
       body.status === 'ACTIVE' ? 'PROJECT_APPROVED_LIVE' : 'PROJECT_REJECTED',
       { status: project.status },
-      { status: body.status, note: body.note || '' }
+      { status: body.status, note: body.note || '', checklist: checklistPayload }
     );
 
     if (project.submitted_by) {
@@ -1897,44 +4189,92 @@ apiRouter.get('/plots', attachOptionalAuth, (req: AuthedRequest, res) => {
       (userHasPermission(req.auth.user_id, 'manage_projects') ||
         userHasPermission(req.auth.user_id, 'manage_verifications')));
   const builderIds = req.auth ? getBuilderIdsForUser(req.auth.user_id) : [];
+  const builderOnly = req.auth ? isBuilderOnlyUser(req.auth.user_id) : false;
   const projectFilter = typeof req.query.project_id === 'string' ? req.query.project_id.trim() : '';
+  const includeBookedSoldForBuilder =
+    req.query.scope === 'builder' && Boolean(req.auth) && (builderOnly || Boolean(canSeeAll));
 
   const plottingProjects = db.projects.filter((p) => {
     if (p.category !== 'PLOTS') return false;
     if (projectFilter && p.project_id !== projectFilter) return false;
-    if (p.status !== 'ACTIVE') {
-      const isOwnSubmission =
-        Boolean(req.auth) &&
-        (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
-      if (!canSeeAll && !isOwnSubmission) return false;
+    const isOwnProject =
+      Boolean(req.auth) &&
+      (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
+    if (builderOnly && !isOwnProject) return false;
+    if (!isProjectPubliclyLive(p, db)) {
+      if (!canSeeAll && !isOwnProject) return false;
     }
     return true;
   });
 
+  const partnerId = req.auth ? getPartnerIdForUser(req.auth.user_id) : null;
+  const projectLiveMap = new Map<string, boolean>();
+  for (const p of plottingProjects) {
+    projectLiveMap.set(p.project_id, isProjectPubliclyLive(p, db));
+  }
+
   const allowedProjectIds = new Set(plottingProjects.map((p) => p.project_id));
   const plots = (db.plot_units || [])
-    .filter((pl) => allowedProjectIds.has(pl.project_id))
+    .filter((pl) => {
+      if (!allowedProjectIds.has(pl.project_id)) return false;
+      if (includeBookedSoldForBuilder) return true;
+      return pl.status !== 'BOOKED' && pl.status !== 'SOLD';
+    })
     .sort((a, b) =>
       String(a.plot_no).localeCompare(String(b.plot_no), undefined, { numeric: true, sensitivity: 'base' })
     )
-    .map((pl) => ({
-      plot_id: pl.plot_id,
-      project_id: pl.project_id,
-      plot_no: pl.plot_no,
-      size_sqyd: Number(pl.size_sqyd),
-      status: pl.status,
-      updated_at: pl.updated_at || pl.created_at,
-    }));
+    .map((pl) => {
+      const bookedByMe = Boolean(partnerId && pl.booked_by_partner_id === partnerId);
+      const linkedBooking =
+        bookedByMe && pl.booking_id
+          ? db.bookings.find((b) => b.booking_id === pl.booking_id)
+          : null;
+      return {
+        plot_id: pl.plot_id,
+        project_id: pl.project_id,
+        plot_no: pl.plot_no,
+        size_sqyd: Number(pl.size_sqyd),
+        status: pl.status,
+        booked_by_me: bookedByMe,
+        can_book: Boolean(
+          partnerId && projectLiveMap.get(pl.project_id) && pl.status === 'AVAILABLE'
+        ),
+        booking_payment_status: linkedBooking
+          ? linkedBooking.payment_status === 'PAID' || linkedBooking.status === 'SOLD'
+            ? 'PAID'
+            : 'PENDING'
+          : null,
+        updated_at: pl.updated_at || pl.created_at,
+      };
+    });
 
-  const projectsOut = plottingProjects.map((p) => ({
-    project_id: p.project_id,
-    project_name: p.project_name,
-    builder_name: db.builders.find((b) => b.builder_id === p.builder_id)?.brand_name || 'Developer',
-    city: p.city,
-    status: p.status,
-    price_per_sqyd: isAuthed ? (p.price_per_sqyd ?? null) : null,
-    can_manage: req.auth ? canUserManageProjectPlots(req.auth.user_id, p) : false,
-  }));
+  const currentPartner = req.auth
+    ? db.partner_profiles.find((pt) => pt.user_id === req.auth!.user_id)
+    : null;
+  const autoPlotTdsPct = currentPartner ? resolvePartnerTdsInfo(currentPartner).tds_pct : null;
+
+  const projectsOut = plottingProjects.map((p) => {
+    const { activeVersion } = getActiveMandateForProject(p.project_id, db);
+    const resolvedMrp = p.mrp_per_sqyd ?? p.price_per_sqyd ?? null;
+    const resolvedFreelancerRate = p.freelancer_rate_per_sqyd ?? null;
+    return {
+      project_id: p.project_id,
+      project_name: p.project_name,
+      builder_name: db.builders.find((b) => b.builder_id === p.builder_id)?.brand_name || 'Developer',
+      city: p.city,
+      status: p.status,
+      is_live: projectLiveMap.get(p.project_id) || false,
+      price_per_sqyd: isAuthed ? resolvedMrp : null,
+      mrp_per_sqyd: isAuthed ? resolvedMrp : null,
+      freelancer_rate_per_sqyd: isAuthed ? resolvedFreelancerRate : null,
+      commission_release_pct: Number(p.commission_release_pct ?? 25),
+      can_manage: req.auth ? canUserManageProjectPlots(req.auth.user_id, p) : false,
+      commission_rate_type: isAuthed ? activeVersion?.rate_type || null : null,
+      commission_rate_value: isAuthed ? (activeVersion?.rate_value ? String(activeVersion.rate_value) : null) : null,
+      commission_basis: isAuthed ? activeVersion?.calculation_basis || null : null,
+      tds_pct: isAuthed ? (autoPlotTdsPct || '20.00') : null,
+    };
+  });
 
   res.json({
     rates_hidden: !isAuthed,
@@ -1962,6 +4302,12 @@ apiRouter.post('/plots', requireAuth, requirePerm('manage_projects', 'OPS', 'BUI
     }
     if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
       res.status(403).json({ error: 'You can only manage plots for your own projects.' });
+      return;
+    }
+    if (body.status !== 'AVAILABLE' && !isProjectPubliclyLive(project, db)) {
+      res.status(409).json({
+        error: 'Plots on pending or unverified projects must remain Available until both builder and project are approved.',
+      });
       return;
     }
 
@@ -2031,6 +4377,15 @@ apiRouter.post('/plots/bulk', requireAuth, requirePerm('manage_projects', 'OPS',
       res.status(403).json({ error: 'You can only upload plots for your own projects.' });
       return;
     }
+    if (
+      !isProjectPubliclyLive(project, db) &&
+      body.plots.some((item) => item.status !== 'AVAILABLE')
+    ) {
+      res.status(409).json({
+        error: 'Plots on pending or unverified projects must remain Available until both builder and project are approved.',
+      });
+      return;
+    }
 
     const existingNos = new Set(
       (db.plot_units || [])
@@ -2098,6 +4453,14 @@ apiRouter.patch('/plots/:plotId', requireAuth, requirePerm('manage_projects', 'O
       })
       .parse(req.body);
 
+    if (body.status && body.status !== 'AVAILABLE' && !isProjectPubliclyLive(project, db)) {
+      res.status(409).json({
+        error: 'Plots on pending or unverified projects cannot be marked Requested, Booked, or Sold until both builder and project are approved.',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
     const updated = await updateDoc(
       'plot_units',
       (pl) => pl.plot_id === existing.plot_id,
@@ -2105,9 +4468,24 @@ apiRouter.patch('/plots/:plotId', requireAuth, requirePerm('manage_projects', 'O
         ...pl,
         status: body.status ?? pl.status,
         size_sqyd: body.size_sqyd !== undefined ? Number(body.size_sqyd) : pl.size_sqyd,
-        updated_at: new Date().toISOString(),
+        booked_by_partner_id: body.status === 'AVAILABLE' ? null : pl.booked_by_partner_id,
+        booking_id: body.status === 'AVAILABLE' ? null : pl.booking_id,
+        updated_at: nowIso,
       })
     );
+
+    if (existing.booking_id && body.status === 'SOLD') {
+      await updateDoc(
+        'bookings',
+        (b) => b.booking_id === existing.booking_id,
+        (b) => ({
+          ...b,
+          status: 'SOLD',
+          payment_status: 'PAID',
+          paid_at: b.paid_at || nowIso,
+        })
+      );
+    }
 
     await writeAudit(
       req.auth!.user_id,
@@ -2172,23 +4550,37 @@ apiRouter.get('/tower-units', attachOptionalAuth, (req: AuthedRequest, res) => {
       (userHasPermission(req.auth.user_id, 'manage_projects') ||
         userHasPermission(req.auth.user_id, 'manage_verifications')));
   const builderIds = req.auth ? getBuilderIdsForUser(req.auth.user_id) : [];
+  const builderOnly = req.auth ? isBuilderOnlyUser(req.auth.user_id) : false;
   const projectFilter = typeof req.query.project_id === 'string' ? req.query.project_id.trim() : '';
+  const includeBookedSoldForBuilder =
+    req.query.scope === 'builder' && Boolean(req.auth) && (builderOnly || Boolean(canSeeAll));
 
   const nonPlotProjects = db.projects.filter((p) => {
     if (p.category === 'PLOTS') return false;
     if (projectFilter && p.project_id !== projectFilter) return false;
-    if (p.status !== 'ACTIVE') {
-      const isOwnSubmission =
-        Boolean(req.auth) &&
-        (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
-      if (!canSeeAll && !isOwnSubmission) return false;
+    const isOwnProject =
+      Boolean(req.auth) &&
+      (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
+    if (builderOnly && !isOwnProject) return false;
+    if (!isProjectPubliclyLive(p, db)) {
+      if (!canSeeAll && !isOwnProject) return false;
     }
     return true;
   });
 
+  const partnerId = req.auth ? getPartnerIdForUser(req.auth.user_id) : null;
+  const projectLiveMap = new Map<string, boolean>();
+  for (const p of nonPlotProjects) {
+    projectLiveMap.set(p.project_id, isProjectPubliclyLive(p, db));
+  }
+
   const allowedProjectIds = new Set(nonPlotProjects.map((p) => p.project_id));
   const units = (db.tower_units || [])
-    .filter((tu) => allowedProjectIds.has(tu.project_id))
+    .filter((tu) => {
+      if (!allowedProjectIds.has(tu.project_id)) return false;
+      if (includeBookedSoldForBuilder) return true;
+      return tu.status !== 'BOOKED' && tu.status !== 'SOLD';
+    })
     .sort((a, b) => {
       const phaseCmp = String(a.phase).localeCompare(String(b.phase), undefined, { numeric: true, sensitivity: 'base' });
       if (phaseCmp !== 0) return phaseCmp;
@@ -2196,28 +4588,58 @@ apiRouter.get('/tower-units', attachOptionalAuth, (req: AuthedRequest, res) => {
       if (towerCmp !== 0) return towerCmp;
       return String(a.unit_no).localeCompare(String(b.unit_no), undefined, { numeric: true, sensitivity: 'base' });
     })
-    .map((tu) => ({
-      unit_id: tu.unit_id,
-      project_id: tu.project_id,
-      phase: tu.phase,
-      tower: tu.tower,
-      unit_no: tu.unit_no,
-      selling_price: isAuthed ? String(tu.selling_price) : null,
-      area_sqft: tu.area_sqft || '',
-      status: tu.status,
-      updated_at: tu.updated_at || tu.created_at,
-    }));
+    .map((tu) => {
+      const bookedByMe = Boolean(partnerId && tu.booked_by_partner_id === partnerId);
+      const linkedBooking =
+        bookedByMe && tu.booking_id
+          ? db.bookings.find((b) => b.booking_id === tu.booking_id)
+          : null;
+      return {
+        unit_id: tu.unit_id,
+        project_id: tu.project_id,
+        phase: tu.phase,
+        tower: tu.tower,
+        unit_no: tu.unit_no,
+        selling_price: isAuthed ? String(tu.selling_price) : null,
+        area_sqft: tu.area_sqft || '',
+        status: tu.status,
+        booked_by_me: bookedByMe,
+        can_book: Boolean(
+          partnerId && projectLiveMap.get(tu.project_id) && tu.status === 'AVAILABLE'
+        ),
+        booking_payment_status: linkedBooking
+          ? linkedBooking.payment_status === 'PAID' || linkedBooking.status === 'SOLD'
+            ? 'PAID'
+            : 'PENDING'
+          : null,
+        updated_at: tu.updated_at || tu.created_at,
+      };
+    });
 
-  const projectsOut = nonPlotProjects.map((p) => ({
-    project_id: p.project_id,
-    project_name: p.project_name,
-    builder_name: db.builders.find((b) => b.builder_id === p.builder_id)?.brand_name || 'Developer',
-    city: p.city,
-    category: p.category,
-    build_type: resolveProjectBuildType(p),
-    status: p.status,
-    can_manage: req.auth ? canUserManageProjectPlots(req.auth.user_id, p) : false,
-  }));
+  const currentTowerPartner = req.auth
+    ? db.partner_profiles.find((pt) => pt.user_id === req.auth!.user_id)
+    : null;
+  const autoTowerTdsPct = currentTowerPartner ? resolvePartnerTdsInfo(currentTowerPartner).tds_pct : null;
+
+  const projectsOut = nonPlotProjects.map((p) => {
+    const { activeVersion } = getActiveMandateForProject(p.project_id, db);
+    return {
+      project_id: p.project_id,
+      project_name: p.project_name,
+      builder_name: db.builders.find((b) => b.builder_id === p.builder_id)?.brand_name || 'Developer',
+      city: p.city,
+      category: p.category,
+      build_type: resolveProjectBuildType(p),
+      status: p.status,
+      is_live: projectLiveMap.get(p.project_id) || false,
+      commission_release_pct: Number(p.commission_release_pct ?? 25),
+      can_manage: req.auth ? canUserManageProjectPlots(req.auth.user_id, p) : false,
+      commission_rate_type: isAuthed ? activeVersion?.rate_type || null : null,
+      commission_rate_value: isAuthed ? (activeVersion?.rate_value ? String(activeVersion.rate_value) : null) : null,
+      commission_basis: isAuthed ? activeVersion?.calculation_basis || null : null,
+      tds_pct: isAuthed ? (autoTowerTdsPct || '20.00') : null,
+    };
+  });
 
   res.json({
     rates_hidden: !isAuthed,
@@ -2248,6 +4670,12 @@ apiRouter.post('/tower-units', requireAuth, requirePerm('manage_projects', 'OPS'
     }
     if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
       res.status(403).json({ error: 'You can only manage inventory for your own projects.' });
+      return;
+    }
+    if (body.status !== 'AVAILABLE' && !isProjectPubliclyLive(project, db)) {
+      res.status(409).json({
+        error: 'Units on pending or unverified projects must remain Available until both builder and project are approved.',
+      });
       return;
     }
 
@@ -2330,6 +4758,15 @@ apiRouter.post('/tower-units/bulk', requireAuth, requirePerm('manage_projects', 
       res.status(403).json({ error: 'You can only upload units for your own projects.' });
       return;
     }
+    if (
+      !isProjectPubliclyLive(project, db) &&
+      body.units.some((item) => item.status !== 'AVAILABLE')
+    ) {
+      res.status(409).json({
+        error: 'Units on pending or unverified projects must remain Available until both builder and project are approved.',
+      });
+      return;
+    }
 
     const existingKeys = new Set(
       (db.tower_units || [])
@@ -2405,6 +4842,14 @@ apiRouter.patch('/tower-units/:unitId', requireAuth, requirePerm('manage_project
       })
       .parse(req.body);
 
+    if (body.status && body.status !== 'AVAILABLE' && !isProjectPubliclyLive(project, db)) {
+      res.status(409).json({
+        error: 'Units on pending or unverified projects cannot be marked Requested, Booked, or Sold until both builder and project are approved.',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
     const updated = await updateDoc(
       'tower_units',
       (tu) => tu.unit_id === existing.unit_id,
@@ -2415,9 +4860,24 @@ apiRouter.patch('/tower-units/:unitId', requireAuth, requirePerm('manage_project
         phase: body.phase ?? tu.phase,
         tower: body.tower ?? tu.tower,
         area_sqft: body.area_sqft !== undefined ? body.area_sqft : tu.area_sqft,
-        updated_at: new Date().toISOString(),
+        booked_by_partner_id: body.status === 'AVAILABLE' ? null : tu.booked_by_partner_id,
+        booking_id: body.status === 'AVAILABLE' ? null : tu.booking_id,
+        updated_at: nowIso,
       })
     );
+
+    if (existing.booking_id && body.status === 'SOLD') {
+      await updateDoc(
+        'bookings',
+        (b) => b.booking_id === existing.booking_id,
+        (b) => ({
+          ...b,
+          status: 'SOLD',
+          payment_status: 'PAID',
+          paid_at: b.paid_at || nowIso,
+        })
+      );
+    }
 
     await writeAudit(
       req.auth!.user_id,
@@ -2687,6 +5147,1107 @@ apiRouter.get('/builder/leads', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
+apiRouter.get('/builder/projects', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const roles = getUserRoles(req.auth!.user_id);
+  const builderIds = getBuilderIdsForUser(req.auth!.user_id);
+  const isStaff =
+    roles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+    (roles.includes('ADMIN') && userHasPermission(req.auth!.user_id, 'manage_projects'));
+
+  if (!isStaff && !roles.includes('BUILDER') && builderIds.length === 0) {
+    res.status(403).json({ error: 'Builder portal access required.' });
+    return;
+  }
+
+  const projects = db.projects
+    .filter((p) =>
+      isStaff ? true : builderIds.includes(p.builder_id) || p.submitted_by === req.auth!.user_id
+    )
+    .map((p) => {
+      const builder = db.builders.find((b) => b.builder_id === p.builder_id);
+      const bookedCount = db.bookings.filter((b) => b.project_id === p.project_id && b.status !== 'CANCELLED').length;
+      const statuses =
+        p.category === 'PLOTS'
+          ? (db.plot_units || []).filter((pl) => pl.project_id === p.project_id).map((pl) => String(pl.status))
+          : (db.tower_units || []).filter((tu) => tu.project_id === p.project_id).map((tu) => String(tu.status));
+      const resolvedMrp = p.mrp_per_sqyd ?? p.price_per_sqyd ?? null;
+      const { mandate: activeMandate, activeVersion } = getActiveMandateForProject(p.project_id, db);
+      return {
+        project_id: p.project_id,
+        project_name: p.project_name,
+        builder_name: builder?.brand_name || 'Developer',
+        city: p.city,
+        address: p.address || '',
+        rera_ref: p.rera_ref || '',
+        summary: p.summary || '',
+        category: p.category,
+        build_type: p.build_type || (p.category === 'PLOTS' ? 'PLOTS' : p.category === 'VILLAS' ? 'LOW_RISE' : 'HIGH_RISE'),
+        status: p.status,
+        commission_release_pct: Number(p.commission_release_pct ?? 25),
+        price_per_sqyd: resolvedMrp ? String(resolvedMrp) : null,
+        mrp_per_sqyd: resolvedMrp ? String(resolvedMrp) : null,
+        freelancer_rate_per_sqyd: p.freelancer_rate_per_sqyd ? String(p.freelancer_rate_per_sqyd) : null,
+        route: activeMandate?.route || 'PLATFORM_MEDIATED',
+        rate_type: activeVersion?.rate_type || 'PERCENTAGE',
+        rate_value: activeVersion?.rate_value ? String(activeVersion.rate_value) : '0.00',
+        calculation_basis: activeVersion?.calculation_basis || 'BOOKING_VALUE',
+        partner_share_pct: activeVersion?.partner_share_pct ? String(activeVersion.partner_share_pct) : '90.00',
+        trigger_code: activeVersion?.trigger_code || 'BOOKING',
+        protection_days: Number(activeVersion?.protection_days ?? 90),
+        booked_count: bookedCount,
+        available_inventory_count: statuses.filter((s) => s === 'AVAILABLE').length,
+        booked_inventory_count: statuses.filter((s) => s === 'BOOKED').length,
+        sold_inventory_count: statuses.filter((s) => s === 'SOLD').length,
+        pending_change_request: getPendingChangeSummary(p.project_id, db),
+      };
+    });
+
+  res.json({ projects });
+});
+
+function resolveAssignedManagersForProject(
+  builderId: string,
+  projectId: string,
+  db = getDb()
+) {
+  return (db.builder_managers || [])
+    .filter((m) => {
+      if (!m || m.is_active === false) return false;
+      if (m.builder_id !== builderId) return false;
+      const scoped: string[] = Array.isArray(m.project_ids) ? m.project_ids : [];
+      return scoped.length === 0 || scoped.includes(projectId);
+    })
+    .map((m) => ({
+      manager_id: String(m.manager_id),
+      builder_id: String(m.builder_id),
+      full_name: String(m.full_name),
+      designation: String(m.designation || 'Sales & Closing Manager'),
+      mobile: String(m.mobile),
+      email: String(m.email),
+    }));
+}
+
+function canManageBuilderManagers(userId: string) {
+  const roles = getUserRoles(userId);
+  const builderIds = getBuilderIdsForUser(userId);
+  const isStaff =
+    roles.some((r) => r === 'MASTER' || r === 'OPS') ||
+    (roles.includes('ADMIN') && userHasPermission(userId, 'manage_projects'));
+  return { isStaff, builderIds, allowed: isStaff || roles.includes('BUILDER') || builderIds.length > 0 };
+}
+
+apiRouter.get('/builder/managers', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const access = canManageBuilderManagers(req.auth!.user_id);
+  if (!access.allowed) {
+    res.status(403).json({ error: 'Builder portal access required.' });
+    return;
+  }
+
+  const buildersOut = db.builders
+    .filter((b) => access.isStaff || access.builderIds.includes(b.builder_id))
+    .map((b) => ({
+      builder_id: b.builder_id,
+      brand_name: b.brand_name,
+      city: b.city,
+    }))
+    .sort((a, b) => a.brand_name.localeCompare(b.brand_name));
+
+  const allowedBuilderIds = new Set(buildersOut.map((b) => b.builder_id));
+  const projectsOut = db.projects
+    .filter((p) => allowedBuilderIds.has(p.builder_id))
+    .map((p) => ({
+      project_id: p.project_id,
+      builder_id: p.builder_id,
+      project_name: p.project_name,
+      city: p.city,
+    }))
+    .sort((a, b) => a.project_name.localeCompare(b.project_name));
+
+  const projectNameMap = new Map(projectsOut.map((p) => [p.project_id, p.project_name]));
+  const builderNameMap = new Map(buildersOut.map((b) => [b.builder_id, b.brand_name]));
+
+  const managers = (db.builder_managers || [])
+    .filter((m) => allowedBuilderIds.has(m.builder_id))
+    .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
+    .map((m) => {
+      const pids: string[] = Array.isArray(m.project_ids) ? m.project_ids : [];
+      return {
+        manager_id: m.manager_id,
+        builder_id: m.builder_id,
+        builder_name: builderNameMap.get(m.builder_id) || 'Builder',
+        project_ids: pids,
+        project_names: pids.map((pid) => projectNameMap.get(pid)).filter(Boolean),
+        full_name: m.full_name,
+        designation: m.designation || 'Sales & Closing Manager',
+        mobile: m.mobile,
+        email: m.email,
+        is_active: m.is_active !== false,
+        created_at: m.created_at,
+        updated_at: m.updated_at || m.created_at,
+      };
+    });
+
+  res.json({
+    managers,
+    builders: buildersOut,
+    projects: projectsOut,
+  });
+});
+
+apiRouter.post('/builder/managers', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        builder_id: z.string().min(1).optional(),
+        project_ids: z.array(z.string().min(1)).max(50).default([]),
+        full_name: z.string().trim().min(2).max(100),
+        designation: z.string().trim().min(2).max(80).default('Sales & Closing Manager'),
+        mobile: z.string().trim().min(10).max(18),
+        email: z.string().trim().email().max(160),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const access = canManageBuilderManagers(req.auth!.user_id);
+    if (!access.allowed) {
+      res.status(403).json({ error: 'Builder portal access required.' });
+      return;
+    }
+
+    const targetBuilderId =
+      body.builder_id ||
+      (access.builderIds.length > 0 ? access.builderIds[0] : undefined);
+    if (!targetBuilderId) {
+      res.status(400).json({ error: 'Please select a builder to assign this manager to.' });
+      return;
+    }
+    const builder = db.builders.find((b) => b.builder_id === targetBuilderId);
+    if (!builder) {
+      res.status(404).json({ error: 'Builder not found.' });
+      return;
+    }
+    if (!access.isStaff && !access.builderIds.includes(targetBuilderId)) {
+      res.status(403).json({ error: 'You can only assign managers for your own builder account.' });
+      return;
+    }
+
+    const validProjectIds = Array.from(new Set(body.project_ids)).filter((pid) =>
+      db.projects.some((p) => p.project_id === pid && p.builder_id === targetBuilderId)
+    );
+    const nowIso = new Date().toISOString();
+    const managerId = crypto.randomUUID();
+
+    const doc = await appendDoc('builder_managers', {
+      _id: managerId,
+      manager_id: managerId,
+      builder_id: targetBuilderId,
+      project_ids: validProjectIds,
+      full_name: body.full_name,
+      designation: body.designation || 'Sales & Closing Manager',
+      mobile: normalizeMobile(body.mobile),
+      email: normalizeEmail(body.email),
+      is_active: true,
+      assigned_by_user_id: req.auth!.user_id,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+
+    const staffUsers = db.users.filter((u) => {
+      const uRoles = getUserRoles(u.user_id);
+      return uRoles.includes('MASTER') || uRoles.includes('OPS');
+    });
+    const scopeText =
+      validProjectIds.length === 0
+        ? 'all projects'
+        : `${validProjectIds.length} project(s)`;
+    for (const staff of staffUsers) {
+      await appendDoc('notifications', {
+        _id: crypto.randomUUID(),
+        notification_id: crypto.randomUUID(),
+        user_id: staff.user_id,
+        channel: 'PUSH',
+        template_code: 'BUILDER_MANAGER_ASSIGNED',
+        summary: `${builder.brand_name} assigned manager ${body.full_name} (${body.mobile}) for ${scopeText} to assist partners & clients on bookings.`,
+        status: 'SENT',
+        sent_at: nowIso,
+      });
+    }
+
+    await writeAudit(req.auth!.user_id, 'builder_managers', managerId, 'MANAGER_ASSIGNED', null, {
+      builder_id: targetBuilderId,
+      full_name: body.full_name,
+      mobile: doc.mobile,
+      email: doc.email,
+      project_ids: validProjectIds,
+    });
+
+    res.status(201).json({
+      manager: {
+        ...doc,
+        builder_name: builder.brand_name,
+      },
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to assign manager.' });
+  }
+});
+
+apiRouter.patch('/builder/managers/:managerId', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        full_name: z.string().trim().min(2).max(100).optional(),
+        designation: z.string().trim().min(2).max(80).optional(),
+        mobile: z.string().trim().min(10).max(18).optional(),
+        email: z.string().trim().email().max(160).optional(),
+        project_ids: z.array(z.string().min(1)).max(50).optional(),
+        is_active: z.boolean().optional(),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const existing = (db.builder_managers || []).find((m) => m.manager_id === req.params.managerId);
+    if (!existing) {
+      res.status(404).json({ error: 'Manager not found.' });
+      return;
+    }
+
+    const access = canManageBuilderManagers(req.auth!.user_id);
+    if (!access.allowed || (!access.isStaff && !access.builderIds.includes(existing.builder_id))) {
+      res.status(403).json({ error: 'You can only update managers for your own builder account.' });
+      return;
+    }
+
+    const nextProjectIds =
+      body.project_ids !== undefined
+        ? Array.from(new Set(body.project_ids)).filter((pid) =>
+            db.projects.some((p) => p.project_id === pid && p.builder_id === existing.builder_id)
+          )
+        : existing.project_ids;
+
+    const nowIso = new Date().toISOString();
+    const updated = await updateDoc(
+      'builder_managers',
+      (m) => m.manager_id === existing.manager_id,
+      (m) => ({
+        ...m,
+        full_name: body.full_name ?? m.full_name,
+        designation: body.designation ?? m.designation,
+        mobile: body.mobile ? normalizeMobile(body.mobile) : m.mobile,
+        email: body.email ? normalizeEmail(body.email) : m.email,
+        project_ids: nextProjectIds,
+        is_active: body.is_active ?? m.is_active,
+        updated_at: nowIso,
+      })
+    );
+
+    await writeAudit(req.auth!.user_id, 'builder_managers', existing.manager_id, 'MANAGER_UPDATED', existing, updated);
+    res.json({ manager: updated });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update manager.' });
+  }
+});
+
+apiRouter.delete('/builder/managers/:managerId', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const existing = (db.builder_managers || []).find((m) => m.manager_id === req.params.managerId);
+    if (!existing) {
+      res.status(404).json({ error: 'Manager not found.' });
+      return;
+    }
+    const access = canManageBuilderManagers(req.auth!.user_id);
+    if (!access.allowed || (!access.isStaff && !access.builderIds.includes(existing.builder_id))) {
+      res.status(403).json({ error: 'You can only remove managers for your own builder account.' });
+      return;
+    }
+    await removeDoc('builder_managers', (m) => m.manager_id === existing.manager_id);
+    await writeAudit(req.auth!.user_id, 'builder_managers', existing.manager_id, 'MANAGER_REMOVED', existing, null);
+    res.json({ deleted: true, manager_id: existing.manager_id });
+  } catch {
+    res.status(500).json({ error: 'Failed to remove manager.' });
+  }
+});
+
+function getPendingChangeSummary(projectId: string, db = getDb()) {
+  const req = (db.project_change_requests || []).find(
+    (r) => r.project_id === projectId && r.status === 'PENDING'
+  );
+  if (!req) return null;
+  const changes = req.changes && typeof req.changes === 'object' ? req.changes : {};
+  const previous = req.previous && typeof req.previous === 'object' ? req.previous : {};
+  return {
+    change_request_id: String(req.change_request_id),
+    status: 'PENDING' as const,
+    changed_fields: Object.keys(changes),
+    changes,
+    previous,
+    submitted_at: String(req.submitted_at || req.updated_at || new Date().toISOString()),
+  };
+}
+
+function buildProjectEditableSnapshot(project: Record<string, any>, db = getDb()): Record<string, any> {
+  const { mandate: activeMandate, activeVersion } = getActiveMandateForProject(project.project_id, db);
+  const resolvedMrp = project.mrp_per_sqyd ?? project.price_per_sqyd ?? null;
+  return {
+    project_name: String(project.project_name || ''),
+    category: String(project.category || 'RESIDENTIAL'),
+    build_type: project.build_type ? String(project.build_type) : null,
+    city: String(project.city || ''),
+    address: String(project.address || ''),
+    rera_ref: String(project.rera_ref || ''),
+    summary: String(project.summary || ''),
+    commission_release_pct: Number(project.commission_release_pct ?? 25),
+    mrp_per_sqyd: resolvedMrp ? String(resolvedMrp) : null,
+    freelancer_rate_per_sqyd: project.freelancer_rate_per_sqyd ? String(project.freelancer_rate_per_sqyd) : null,
+    route: activeMandate?.route ? String(activeMandate.route) : 'PLATFORM_MEDIATED',
+    rate_type: activeVersion?.rate_type ? String(activeVersion.rate_type) : 'PERCENTAGE',
+    rate_value: activeVersion?.rate_value !== undefined && activeVersion?.rate_value !== null ? String(activeVersion.rate_value) : null,
+    partner_share_pct: activeVersion?.partner_share_pct !== undefined && activeVersion?.partner_share_pct !== null ? String(activeVersion.partner_share_pct) : '90.00',
+    protection_days: Number(activeVersion?.protection_days ?? 90),
+    trigger_code: activeVersion?.trigger_code ? String(activeVersion.trigger_code) : 'BOOKING',
+  };
+}
+
+function normalizeComparable(val: unknown): string {
+  if (val === undefined || val === null || val === '') return '';
+  return String(val).trim();
+}
+
+function filterEffectiveChanges(
+  previous: Record<string, any>,
+  proposed: Record<string, any>
+): Record<string, any> {
+  const diff: Record<string, any> = {};
+  for (const [key, value] of Object.entries(proposed)) {
+    if (value === undefined) continue;
+    if (normalizeComparable(previous[key]) !== normalizeComparable(value)) {
+      diff[key] = value;
+    }
+  }
+  return diff;
+}
+
+function canApproveProjectChanges(userId: string): boolean {
+  const roles = getUserRoles(userId);
+  return (
+    roles.includes('MASTER') ||
+    roles.includes('OPS') ||
+    userHasPermission(userId, 'manage_projects') ||
+    userHasPermission(userId, 'manage_verifications')
+  );
+}
+
+async function applyProjectChangesToLive(
+  project: Record<string, any>,
+  changes: Record<string, any>,
+  actorUserId: string,
+  db = getDb()
+) {
+  const prevReleasePct = Number(project.commission_release_pct ?? 25);
+  const nextCategory = (changes.category || project.category) as string;
+  const nextReleasePct =
+    changes.commission_release_pct !== undefined
+      ? Number(changes.commission_release_pct)
+      : prevReleasePct;
+  const nextBuildType =
+    nextCategory === 'PLOTS'
+      ? 'PLOTS'
+      : changes.build_type !== undefined
+      ? changes.build_type
+      : project.build_type || (nextCategory === 'VILLAS' ? 'LOW_RISE' : 'HIGH_RISE');
+
+  const prevMrp = project.mrp_per_sqyd ?? project.price_per_sqyd ?? null;
+  const prevFree = project.freelancer_rate_per_sqyd ?? null;
+  const nextMrp =
+    changes.mrp_per_sqyd !== undefined
+      ? changes.mrp_per_sqyd
+      : prevMrp
+      ? String(prevMrp)
+      : null;
+  const nextFree =
+    changes.freelancer_rate_per_sqyd !== undefined
+      ? changes.freelancer_rate_per_sqyd
+      : prevFree
+      ? String(prevFree)
+      : null;
+
+  let plotSpreadRate: string | null = null;
+  if (nextCategory === 'PLOTS' && nextMrp && nextFree) {
+    const mrpDec = parseDecimal(String(nextMrp));
+    const freeDec = parseDecimal(String(nextFree));
+    if (mrpDec <= freeDec) {
+      throw new Error('MRP per sq yd must be greater than the freelancer rate per sq yd.');
+    }
+    plotSpreadRate = formatDecimal(mrpDec - freeDec);
+  }
+
+  const updatedProject = await updateDoc(
+    'projects',
+    (p) => p.project_id === project.project_id,
+    (p) => ({
+      ...p,
+      project_name: changes.project_name !== undefined ? changes.project_name : p.project_name,
+      category: nextCategory,
+      build_type: nextBuildType,
+      city: changes.city !== undefined ? changes.city : p.city,
+      address: changes.address !== undefined ? changes.address : p.address,
+      rera_ref: changes.rera_ref !== undefined ? changes.rera_ref : p.rera_ref,
+      summary: changes.summary !== undefined ? changes.summary : p.summary,
+      commission_release_pct: nextReleasePct,
+      price_per_sqyd: nextCategory === 'PLOTS' ? nextMrp : p.price_per_sqyd,
+      mrp_per_sqyd: nextCategory === 'PLOTS' ? nextMrp : p.mrp_per_sqyd,
+      freelancer_rate_per_sqyd: nextCategory === 'PLOTS' ? nextFree : p.freelancer_rate_per_sqyd,
+    })
+  );
+
+  const { mandate: activeMandate, activeVersion } = getActiveMandateForProject(project.project_id, db);
+  if (activeMandate && changes.route) {
+    await updateDoc(
+      'commission_mandates',
+      (m) => m.mandate_id === activeMandate.mandate_id,
+      (m) => ({ ...m, route: changes.route })
+    );
+  }
+
+  if (activeVersion) {
+    const shouldUpdateMandate =
+      plotSpreadRate !== null ||
+      changes.rate_type !== undefined ||
+      changes.rate_value !== undefined ||
+      changes.partner_share_pct !== undefined ||
+      changes.protection_days !== undefined ||
+      changes.trigger_code !== undefined;
+
+    if (shouldUpdateMandate) {
+      const nextRateType = plotSpreadRate
+        ? 'PER_SQYD'
+        : changes.rate_type || activeVersion.rate_type || 'PERCENTAGE';
+      const nextRateValue = plotSpreadRate
+        ? plotSpreadRate
+        : changes.rate_value !== undefined && changes.rate_value !== null && String(changes.rate_value).trim() !== ''
+        ? formatDecimal(parseDecimal(String(changes.rate_value)))
+        : String(activeVersion.rate_value);
+      const nextCalcBasis = plotSpreadRate
+        ? 'AREA'
+        : nextRateType === 'FIXED'
+        ? 'UNIT'
+        : nextRateType === 'PER_SQYD'
+        ? 'AREA'
+        : 'BOOKING_VALUE';
+      const nextShare =
+        changes.partner_share_pct !== undefined &&
+        changes.partner_share_pct !== null &&
+        String(changes.partner_share_pct).trim() !== ''
+          ? formatDecimal(parseDecimal(String(changes.partner_share_pct)))
+          : String(activeVersion.partner_share_pct || '90.00');
+      const nextPlatformPct = formatDecimal(parseDecimal('100.00') - parseDecimal(nextShare));
+
+      await updateDoc(
+        'mandate_versions',
+        (mv) => mv.mandate_version_id === activeVersion.mandate_version_id,
+        (mv) => ({
+          ...mv,
+          rate_type: nextRateType,
+          rate_value: nextRateValue,
+          calculation_basis: nextCalcBasis,
+          partner_share_pct: nextShare,
+          platform_fee_pct: nextPlatformPct,
+          protection_days:
+            changes.protection_days !== undefined
+              ? Number(changes.protection_days)
+              : mv.protection_days ?? 90,
+          trigger_code: changes.trigger_code ?? mv.trigger_code ?? 'BOOKING',
+        })
+      );
+    }
+  }
+
+  // If commission release % changed, sync pending bookings & unlock partner alerts
+  if (nextReleasePct !== prevReleasePct) {
+    const nowIso = new Date().toISOString();
+    const matchingBookings = db.bookings.filter(
+      (b) =>
+        b.project_id === project.project_id &&
+        b.status !== 'CANCELLED' &&
+        b.status !== 'SOLD' &&
+        b.payment_status !== 'PAID'
+    );
+    for (const bk of matchingBookings) {
+      const saleVal = Number(bk.sale_value || 0);
+      const paidVal = Number(bk.client_paid_amount || 0);
+      const paidPct = saleVal > 0 ? Math.min(100, Math.round((paidVal / saleVal) * 10000) / 100) : 0;
+      const reachedNow = paidPct >= nextReleasePct;
+      const newlyEligible = reachedNow && !bk.commission_release_eligible;
+
+      await updateDoc(
+        'bookings',
+        (b) => b.booking_id === bk.booking_id,
+        (b) => ({
+          ...b,
+          commission_release_pct: nextReleasePct,
+          commission_release_eligible: reachedNow ? true : Boolean(b.commission_release_eligible),
+          commission_release_reached_at: newlyEligible ? nowIso : b.commission_release_reached_at || null,
+          commission_release_popup_seen_at: newlyEligible ? null : b.commission_release_popup_seen_at || null,
+        })
+      );
+
+      if (newlyEligible) {
+        const lead = db.leads.find((l) => l.lead_id === bk.lead_id);
+        const partner = lead ? db.partner_profiles.find((p) => p.partner_id === lead.partner_id) : null;
+        if (partner?.user_id) {
+          await appendDoc('notifications', {
+            _id: crypto.randomUUID(),
+            notification_id: crypto.randomUUID(),
+            user_id: partner.user_id,
+            channel: 'PUSH',
+            template_code: 'COMMISSION_RELEASE_READY',
+            summary: `Commission release milestone (${nextReleasePct}%) reached for ${bk.unit_ref} at ${project.project_name}!`,
+            status: 'SENT',
+            sent_at: nowIso,
+          });
+        }
+      }
+    }
+  }
+
+  return { updatedProject, plotSpreadRate, nextReleasePct, actorUserId };
+}
+
+async function queueProjectChangeRequest(
+  project: Record<string, any>,
+  actorUserId: string,
+  proposedFields: Record<string, any>,
+  db = getDb()
+) {
+  const previous = buildProjectEditableSnapshot(project, db);
+  const existing = (db.project_change_requests || []).find(
+    (r) => r.project_id === project.project_id && r.status === 'PENDING'
+  );
+  const mergedProposed: Record<string, any> = {
+    ...(existing?.changes && typeof existing.changes === 'object' ? existing.changes : {}),
+    ...Object.fromEntries(Object.entries(proposedFields).filter(([, v]) => v !== undefined)),
+  };
+
+  // Keep plotted rate_value strictly synchronized with MRP - Freelancer Rate when plotted
+  const effectiveCategory = String(mergedProposed.category || previous.category);
+  const effectiveMrp =
+    mergedProposed.mrp_per_sqyd !== undefined ? mergedProposed.mrp_per_sqyd : previous.mrp_per_sqyd;
+  const effectiveFree =
+    mergedProposed.freelancer_rate_per_sqyd !== undefined
+      ? mergedProposed.freelancer_rate_per_sqyd
+      : previous.freelancer_rate_per_sqyd;
+  if (effectiveCategory === 'PLOTS' && effectiveMrp && effectiveFree) {
+    const mrpDec = parseDecimal(String(effectiveMrp));
+    const freeDec = parseDecimal(String(effectiveFree));
+    if (mrpDec > freeDec) {
+      mergedProposed.rate_type = 'PER_SQYD';
+      mergedProposed.rate_value = formatDecimal(mrpDec - freeDec);
+    }
+  }
+
+  const effectiveChanges = filterEffectiveChanges(previous, mergedProposed);
+  if (Object.keys(effectiveChanges).length === 0) {
+    return { noChanges: true as const, changeRequest: null };
+  }
+
+  const nowIso = new Date().toISOString();
+  let saved: Record<string, any> | null = null;
+  if (existing) {
+    saved = await updateDoc(
+      'project_change_requests',
+      (r) => r.change_request_id === existing.change_request_id,
+      (r) => ({
+        ...r,
+        previous,
+        changes: effectiveChanges,
+        submitted_by: actorUserId,
+        submitted_at: nowIso,
+        updated_at: nowIso,
+      })
+    );
+  } else {
+    const changeReqId = crypto.randomUUID();
+    const record = {
+      _id: changeReqId,
+      change_request_id: changeReqId,
+      project_id: project.project_id,
+      builder_id: project.builder_id,
+      submitted_by: actorUserId,
+      status: 'PENDING',
+      previous,
+      changes: effectiveChanges,
+      review_note: '',
+      reviewed_by: null,
+      reviewed_at: null,
+      submitted_at: nowIso,
+      updated_at: nowIso,
+    };
+    saved = await appendDoc('project_change_requests', record);
+  }
+
+  await writeAudit(
+    actorUserId,
+    'project_change_requests',
+    saved?.change_request_id || project.project_id,
+    'PROJECT_CHANGE_REQUESTED',
+    previous,
+    effectiveChanges
+  );
+
+  return {
+    noChanges: false as const,
+    changeRequest: saved,
+    changedFields: Object.keys(effectiveChanges),
+  };
+}
+
+apiRouter.patch('/projects/:projectId/commission-release', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        commission_release_pct: z.coerce.number().int().min(1).max(100),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const project = db.projects.find((p) => p.project_id === req.params.projectId);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only update commission release % for your own projects.' });
+      return;
+    }
+
+    const prevPct = Number(project.commission_release_pct ?? 25);
+    const nextPct = body.commission_release_pct;
+
+    if (isBuilderOnlyUser(req.auth!.user_id) && project.status === 'ACTIVE') {
+      const queued = await queueProjectChangeRequest(
+        project,
+        req.auth!.user_id,
+        { commission_release_pct: nextPct },
+        db
+      );
+      if (queued.noChanges) {
+        res.json({
+          pending_approval: false,
+          project,
+          commission_release_pct: prevPct,
+          message: 'No changes detected.',
+        });
+        return;
+      }
+      res.status(202).json({
+        pending_approval: true,
+        change_request: queued.changeRequest,
+        project,
+        commission_release_pct: prevPct,
+        message:
+          'Changes sent to admin for approval. Live project details will remain unchanged until approved.',
+      });
+      return;
+    }
+
+    const { updatedProject } = await applyProjectChangesToLive(
+      project,
+      { commission_release_pct: nextPct },
+      req.auth!.user_id,
+      db
+    );
+
+    await writeAudit(
+      req.auth!.user_id,
+      'projects',
+      project.project_id,
+      'COMMISSION_RELEASE_PCT_UPDATED',
+      { commission_release_pct: prevPct },
+      { commission_release_pct: nextPct }
+    );
+
+    res.json({ project: updatedProject, commission_release_pct: nextPct, pending_approval: false });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update commission release percentage.' });
+  }
+});
+
+apiRouter.patch('/projects/:projectId/plot-pricing', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        mrp_per_sqyd: decimalString.optional().or(z.literal('')).nullable(),
+        freelancer_rate_per_sqyd: decimalString.optional().or(z.literal('')).nullable(),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const project = db.projects.find((p) => p.project_id === req.params.projectId);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    if (project.category !== 'PLOTS') {
+      res.status(400).json({ error: 'Per sq yd pricing applies only to plotted projects.' });
+      return;
+    }
+    if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only update pricing for your own projects.' });
+      return;
+    }
+
+    const mrpStr = typeof body.mrp_per_sqyd === 'string' ? body.mrp_per_sqyd.trim() : '';
+    const freelancerStr =
+      typeof body.freelancer_rate_per_sqyd === 'string' ? body.freelancer_rate_per_sqyd.trim() : '';
+
+    if (mrpStr && parseDecimal(mrpStr) <= 0n) {
+      res.status(400).json({ error: 'MRP per sq yd must be greater than zero.' });
+      return;
+    }
+    if (freelancerStr && parseDecimal(freelancerStr) <= 0n) {
+      res.status(400).json({ error: 'Freelancer rate per sq yd must be greater than zero.' });
+      return;
+    }
+
+    const prevMrp = project.mrp_per_sqyd ?? project.price_per_sqyd ?? null;
+    const prevFreelancer = project.freelancer_rate_per_sqyd ?? null;
+    const nextMrp =
+      body.mrp_per_sqyd === undefined
+        ? prevMrp
+          ? String(prevMrp)
+          : null
+        : mrpStr
+        ? formatDecimal(parseDecimal(mrpStr))
+        : null;
+    const nextFreelancer =
+      body.freelancer_rate_per_sqyd === undefined
+        ? prevFreelancer
+          ? String(prevFreelancer)
+          : null
+        : freelancerStr
+        ? formatDecimal(parseDecimal(freelancerStr))
+        : null;
+
+    const mrpValDec = nextMrp ? parseDecimal(nextMrp) : 0n;
+    const freeValDec = nextFreelancer ? parseDecimal(nextFreelancer) : 0n;
+    let computedRateValue: string | null = null;
+    if (nextMrp && nextFreelancer) {
+      if (mrpValDec <= freeValDec) {
+        res.status(400).json({
+          error: 'MRP per sq yd must be greater than the freelancer rate per sq yd.',
+        });
+        return;
+      }
+      computedRateValue = formatDecimal(mrpValDec - freeValDec);
+    }
+
+    if (isBuilderOnlyUser(req.auth!.user_id) && project.status === 'ACTIVE') {
+      const queued = await queueProjectChangeRequest(
+        project,
+        req.auth!.user_id,
+        {
+          mrp_per_sqyd: nextMrp,
+          freelancer_rate_per_sqyd: nextFreelancer,
+          ...(computedRateValue ? { rate_type: 'PER_SQYD', rate_value: computedRateValue } : {}),
+        },
+        db
+      );
+      if (queued.noChanges) {
+        res.json({
+          pending_approval: false,
+          project,
+          mrp_per_sqyd: prevMrp,
+          freelancer_rate_per_sqyd: prevFreelancer,
+          rate_value: computedRateValue,
+          message: 'No changes detected.',
+        });
+        return;
+      }
+      res.status(202).json({
+        pending_approval: true,
+        change_request: queued.changeRequest,
+        project,
+        mrp_per_sqyd: prevMrp,
+        freelancer_rate_per_sqyd: prevFreelancer,
+        rate_value: computedRateValue,
+        message:
+          'Plot pricing changes sent to admin for approval. Live prices will remain unchanged until approved.',
+      });
+      return;
+    }
+
+    const { updatedProject } = await applyProjectChangesToLive(
+      project,
+      {
+        mrp_per_sqyd: nextMrp,
+        freelancer_rate_per_sqyd: nextFreelancer,
+        ...(computedRateValue ? { rate_type: 'PER_SQYD', rate_value: computedRateValue } : {}),
+      },
+      req.auth!.user_id,
+      db
+    );
+
+    await writeAudit(
+      req.auth!.user_id,
+      'projects',
+      project.project_id,
+      'PLOT_PRICING_UPDATED',
+      { mrp_per_sqyd: prevMrp, freelancer_rate_per_sqyd: prevFreelancer },
+      { mrp_per_sqyd: nextMrp, freelancer_rate_per_sqyd: nextFreelancer, rate_value: computedRateValue }
+    );
+
+    res.json({
+      project: updatedProject,
+      mrp_per_sqyd: nextMrp,
+      freelancer_rate_per_sqyd: nextFreelancer,
+      rate_value: computedRateValue,
+      pending_approval: false,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update plot pricing.' });
+  }
+});
+
+apiRouter.patch('/projects/:projectId', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        project_name: z.string().trim().min(3).max(140).optional(),
+        category: z.enum(['RESIDENTIAL', 'COMMERCIAL', 'PLOTS', 'VILLAS']).optional(),
+        build_type: z.enum(['HIGH_RISE', 'LOW_RISE', 'PLOTS', 'COMMERCIAL', 'VILLAS']).optional().nullable(),
+        city: z.string().trim().min(2).max(60).optional(),
+        address: z.string().trim().min(5).max(220).optional(),
+        rera_ref: z.string().trim().min(4).max(100).optional(),
+        summary: z.string().trim().max(400).optional(),
+        commission_release_pct: z.coerce.number().int().min(1).max(100).optional(),
+        mrp_per_sqyd: decimalString.optional().or(z.literal('')).nullable(),
+        freelancer_rate_per_sqyd: decimalString.optional().or(z.literal('')).nullable(),
+        route: z.enum(['DIRECT_BUILDER', 'PLATFORM_MEDIATED']).optional(),
+        rate_type: z.enum(['PERCENTAGE', 'FIXED', 'PER_SQYD', 'PER_UNIT']).optional(),
+        rate_value: decimalString.optional().or(z.literal('')),
+        partner_share_pct: decimalString.optional().or(z.literal('')),
+        protection_days: z.coerce.number().int().min(7).max(365).optional(),
+        trigger_code: z.enum(['BOOKING', 'COLLECTION_THRESHOLD', 'REGISTRATION']).optional(),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const project = db.projects.find((p) => p.project_id === req.params.projectId);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    if (!canUserManageProjectPlots(req.auth!.user_id, project)) {
+      res.status(403).json({ error: 'You can only edit details for your own projects.' });
+      return;
+    }
+
+    const nextCategory = body.category || project.category;
+    const prevMrp = project.mrp_per_sqyd ?? project.price_per_sqyd ?? null;
+    const prevFree = project.freelancer_rate_per_sqyd ?? null;
+
+    const mrpStr =
+      body.mrp_per_sqyd === undefined
+        ? prevMrp
+          ? String(prevMrp)
+          : ''
+        : typeof body.mrp_per_sqyd === 'string'
+        ? body.mrp_per_sqyd.trim()
+        : '';
+    const freeStr =
+      body.freelancer_rate_per_sqyd === undefined
+        ? prevFree
+          ? String(prevFree)
+          : ''
+        : typeof body.freelancer_rate_per_sqyd === 'string'
+        ? body.freelancer_rate_per_sqyd.trim()
+        : '';
+
+    let nextMrp: string | null = prevMrp ? String(prevMrp) : null;
+    let nextFree: string | null = prevFree ? String(prevFree) : null;
+    let plotSpreadRate: string | null = null;
+
+    if (nextCategory === 'PLOTS') {
+      if (mrpStr && parseDecimal(mrpStr) <= 0n) {
+        res.status(400).json({ error: 'MRP per sq yd must be greater than zero.' });
+        return;
+      }
+      if (freeStr && parseDecimal(freeStr) <= 0n) {
+        res.status(400).json({ error: 'Freelancer rate per sq yd must be greater than zero.' });
+        return;
+      }
+      nextMrp = mrpStr ? formatDecimal(parseDecimal(mrpStr)) : null;
+      nextFree = freeStr ? formatDecimal(parseDecimal(freeStr)) : null;
+      if (nextMrp && nextFree) {
+        const mrpDec = parseDecimal(nextMrp);
+        const freeDec = parseDecimal(nextFree);
+        if (mrpDec <= freeDec) {
+          res.status(400).json({
+            error: 'MRP per sq yd must be greater than the freelancer rate per sq yd.',
+          });
+          return;
+        }
+        plotSpreadRate = formatDecimal(mrpDec - freeDec);
+      }
+    }
+
+    if (body.partner_share_pct && body.partner_share_pct.trim()) {
+      const shareDec = parseDecimal(body.partner_share_pct);
+      if (shareDec <= 0n || shareDec > parseDecimal('100.00')) {
+        res.status(400).json({ error: 'Partner share percentage must be between 0 and 100.' });
+        return;
+      }
+    }
+
+    const beforeSnapshot = buildProjectEditableSnapshot(project, db);
+    const nextBuildType =
+      nextCategory === 'PLOTS'
+        ? 'PLOTS'
+        : body.build_type || project.build_type || (nextCategory === 'VILLAS' ? 'LOW_RISE' : 'HIGH_RISE');
+
+    const normalizedProposed: Record<string, any> = {
+      ...(body.project_name !== undefined ? { project_name: body.project_name } : {}),
+      ...(body.category !== undefined ? { category: nextCategory } : {}),
+      ...(body.build_type !== undefined || body.category !== undefined ? { build_type: nextBuildType } : {}),
+      ...(body.city !== undefined ? { city: body.city } : {}),
+      ...(body.address !== undefined ? { address: body.address } : {}),
+      ...(body.rera_ref !== undefined ? { rera_ref: body.rera_ref } : {}),
+      ...(body.summary !== undefined ? { summary: body.summary } : {}),
+      ...(body.commission_release_pct !== undefined
+        ? { commission_release_pct: body.commission_release_pct }
+        : {}),
+      ...(nextCategory === 'PLOTS' && (body.mrp_per_sqyd !== undefined || body.category === 'PLOTS')
+        ? { mrp_per_sqyd: nextMrp }
+        : {}),
+      ...(nextCategory === 'PLOTS' && (body.freelancer_rate_per_sqyd !== undefined || body.category === 'PLOTS')
+        ? { freelancer_rate_per_sqyd: nextFree }
+        : {}),
+      ...(body.route !== undefined ? { route: body.route } : {}),
+      ...(plotSpreadRate !== null
+        ? { rate_type: 'PER_SQYD', rate_value: plotSpreadRate }
+        : {
+            ...(body.rate_type !== undefined ? { rate_type: body.rate_type } : {}),
+            ...(body.rate_value !== undefined && body.rate_value.trim() !== ''
+              ? { rate_value: formatDecimal(parseDecimal(body.rate_value)) }
+              : {}),
+          }),
+      ...(body.partner_share_pct !== undefined && body.partner_share_pct.trim() !== ''
+        ? { partner_share_pct: formatDecimal(parseDecimal(body.partner_share_pct)) }
+        : {}),
+      ...(body.protection_days !== undefined ? { protection_days: body.protection_days } : {}),
+      ...(body.trigger_code !== undefined ? { trigger_code: body.trigger_code } : {}),
+    };
+
+    if (isBuilderOnlyUser(req.auth!.user_id) && project.status === 'ACTIVE') {
+      const queued = await queueProjectChangeRequest(project, req.auth!.user_id, normalizedProposed, db);
+      if (queued.noChanges) {
+        res.json({
+          pending_approval: false,
+          project: hydrateProjectCard(project, true),
+          rate_value: plotSpreadRate,
+          message: 'No changes detected.',
+        });
+        return;
+      }
+      res.status(202).json({
+        pending_approval: true,
+        change_request: queued.changeRequest,
+        project: {
+          ...hydrateProjectCard(project, true),
+          pending_change_request: getPendingChangeSummary(project.project_id, db),
+        },
+        rate_value: plotSpreadRate,
+        message:
+          'Changes sent to admin for approval. Live project details will remain unchanged until approved.',
+      });
+      return;
+    }
+
+    const { updatedProject } = await applyProjectChangesToLive(
+      project,
+      normalizedProposed,
+      req.auth!.user_id,
+      db
+    );
+
+    await writeAudit(
+      req.auth!.user_id,
+      'projects',
+      project.project_id,
+      'PROJECT_UPDATED',
+      beforeSnapshot,
+      normalizedProposed
+    );
+
+    res.json({
+      project: updatedProject ? hydrateProjectCard(updatedProject, true) : null,
+      rate_value: plotSpreadRate,
+      pending_approval: false,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update project details.' });
+  }
+});
+
+apiRouter.get('/builder/bookings', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const roles = getUserRoles(req.auth!.user_id);
+  const builderIds = getBuilderIdsForUser(req.auth!.user_id);
+  const isStaff =
+    roles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+    (roles.includes('ADMIN') && userHasPermission(req.auth!.user_id, 'manage_bookings'));
+
+  if (!isStaff && !roles.includes('BUILDER') && builderIds.length === 0) {
+    res.status(403).json({ error: 'Builder portal access required.' });
+    return;
+  }
+
+  const list = db.bookings
+    .filter((b) => {
+      if (b.status === 'CANCELLED') return false;
+      if (isStaff) return true;
+      const project = db.projects.find((p) => p.project_id === b.project_id);
+      return Boolean(project && builderIds.includes(project.builder_id));
+    })
+    .sort((a, b) => new Date(b.booked_at).getTime() - new Date(a.booked_at).getTime())
+    .map((b) => {
+      const lead = db.leads.find((l) => l.lead_id === b.lead_id);
+      const project = db.projects.find((p) => p.project_id === b.project_id);
+      const customer = lead ? db.customers.find((c) => c.customer_id === lead.customer_id) : null;
+      const metrics = resolveBookingPaymentMetrics(b, project);
+      return {
+        booking_id: b.booking_id,
+        booking_ref: b.booking_ref,
+        lead_ref: lead?.lead_ref || '',
+        project_id: b.project_id,
+        project_name: project?.project_name || 'Project',
+        customer_name: customer?.full_name || 'Client',
+        unit_ref: b.unit_ref,
+        booked_at: b.booked_at,
+        sale_value: String(b.sale_value || '0.00'),
+        currency: b.currency || 'INR',
+        status: b.status,
+        payment_status: b.payment_status === 'PAID' || b.status === 'SOLD' ? 'PAID' : 'PENDING',
+        paid_at: b.paid_at || null,
+        ...metrics,
+        payment_history: (Array.isArray(b.payment_history) ? b.payment_history : []).map((ph: Record<string, any>) => ({
+          ...ph,
+          recorded_by_name: ph?.recorded_by_role === 'PARTNER' ? 'Partner' : ph?.recorded_by_name,
+        })),
+      };
+    });
+
+  res.json({ bookings: list });
+});
+
 apiRouter.get('/leads', requireAuth, (req: AuthedRequest, res) => {
   const db = getDb();
   const status = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
@@ -2710,10 +6271,25 @@ apiRouter.get('/leads', requireAuth, (req: AuthedRequest, res) => {
     })
     .filter(Boolean);
 
+  const callerRoles = getUserRoles(req.auth!.user_id);
+  const canListAllPartners =
+    callerRoles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+    (callerRoles.includes('ADMIN') && userHasPermission(req.auth!.user_id, 'manage_leads'));
+  const ownPartnerId = getPartnerIdForUser(req.auth!.user_id);
+  const visiblePartners = canListAllPartners
+    ? db.partner_profiles
+    : ownPartnerId
+    ? db.partner_profiles.filter((p) => p.partner_id === ownPartnerId)
+    : [];
+
   res.json({
     leads: scoped.map((l) => hydrateLead(l, { builderView: shouldRedactLeadForBuilder(req.auth, l) })),
     duplicate_cases: duplicateCases,
-    partners: db.partner_profiles.map((p) => ({ partner_id: p.partner_id, display_name: p.display_name, kyc_status: p.kyc_status })),
+    partners: visiblePartners.map((p) => ({
+      partner_id: p.partner_id,
+      display_name: p.display_name,
+      kyc_status: p.kyc_status,
+    })),
   });
 });
 
@@ -2741,9 +6317,9 @@ apiRouter.post('/leads', requireAuth, requirePerm('manage_leads', 'OPS', 'PARTNE
       res.status(404).json({ error: 'Selected project not found.' });
       return;
     }
-    if (project.status !== 'ACTIVE') {
+    if (!isProjectPubliclyLive(project, db)) {
       res.status(409).json({
-        error: 'Leads can only be registered on approved live projects.',
+        error: 'Leads can only be registered on approved live projects from verified builders.',
       });
       return;
     }
@@ -2920,6 +6496,21 @@ apiRouter.post('/leads/:id/events', requireAuth, async (req: AuthedRequest, res)
     const nowIso = new Date().toISOString();
     const prevStatus = lead.status;
     if (body.to_status && body.to_status !== prevStatus) {
+      const userId = req.auth!.user_id;
+      const roles = getUserRoles(userId);
+      const isStaff =
+        roles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+        (roles.includes('ADMIN') && userHasPermission(userId, 'manage_leads'));
+      const project = db.projects.find((p) => p.project_id === lead.project_id);
+      const isOwningBuilder = Boolean(
+        project && getBuilderIdsForUser(userId).includes(project.builder_id)
+      );
+      if (!isStaff && !isOwningBuilder) {
+        res.status(403).json({
+          error: 'Only staff or the project builder can change lead status. You may still add notes.',
+        });
+        return;
+      }
       await updateDoc('leads', (l) => l.lead_id === lead.lead_id, (l) => ({
         ...l,
         status: body.to_status,
@@ -3008,6 +6599,21 @@ apiRouter.post('/duplicates/:id/resolve', requireAuth, requirePerm('manage_leads
       return;
     }
 
+    const dupLead = db.leads.find((l) => l.lead_id === dup.lead_id);
+    const userId = req.auth!.user_id;
+    const roles = getUserRoles(userId);
+    const isStaff =
+      roles.some((r) => r === 'MASTER' || r === 'OPS') ||
+      (roles.includes('ADMIN') && userHasPermission(userId, 'manage_leads'));
+    const dupProject = dupLead ? db.projects.find((p) => p.project_id === dupLead.project_id) : null;
+    const isOwningBuilder = Boolean(
+      dupProject && getBuilderIdsForUser(userId).includes(dupProject.builder_id)
+    );
+    if (!isStaff && !isOwningBuilder) {
+      res.status(403).json({ error: 'You can only resolve duplicate cases for your own projects.' });
+      return;
+    }
+
     const body = z
       .object({
         resolution: z.enum(['ACCEPTED_ORIGINAL', 'OVERRIDDEN_NEW', 'MERGED']),
@@ -3069,8 +6675,20 @@ apiRouter.get('/bookings', requireAuth, (req: AuthedRequest, res) => {
       const commission = db.commission_records.find((c) => c.booking_id === b.booking_id) || null;
       const mv = db.mandate_versions.find((v) => v.mandate_version_id === lead.mandate_version_id);
       const redact = shouldRedactLeadForBuilder(req.auth, lead);
+      const paymentMetrics = resolveBookingPaymentMetrics(b, project);
       return {
         ...b,
+        payment_status: b.payment_status === 'PAID' || b.status === 'SOLD' ? 'PAID' : 'PENDING',
+        paid_at: b.paid_at || null,
+        inventory_kind: b.inventory_kind || null,
+        inventory_id: b.inventory_id || null,
+        ...paymentMetrics,
+        payment_history: (Array.isArray(b.payment_history) ? b.payment_history : []).map(
+          (ph: Record<string, any>) =>
+            redact && ph?.recorded_by_role === 'PARTNER'
+              ? { ...ph, recorded_by_name: 'Partner' }
+              : ph
+        ),
         lead_ref: lead.lead_ref,
         customer_name: customer?.full_name || '',
         partner_name: redact ? 'DealKarta Protected Partner' : partner?.display_name || '',
@@ -3083,6 +6701,9 @@ apiRouter.get('/bookings', requireAuth, (req: AuthedRequest, res) => {
         snapshot_trigger_code: redact ? null : lead.snapshot_trigger_code,
         milestones,
         commission_record: redact ? null : commission,
+        assigned_managers: project
+          ? resolveAssignedManagersForProject(project.builder_id, project.project_id, db)
+          : [],
       };
     })
     .filter(Boolean);
@@ -3121,6 +6742,19 @@ apiRouter.post('/bookings', requireAuth, requirePerm('manage_bookings', 'OPS', '
     const lead = db.leads.find((l) => l.lead_id === body.lead_id);
     if (!lead) {
       res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    const userId = req.auth!.user_id;
+    const roles = getUserRoles(userId);
+    const isStaff =
+      roles.some((r) => r === 'MASTER' || r === 'OPS') ||
+      (roles.includes('ADMIN') && userHasPermission(userId, 'manage_bookings'));
+    const leadProject = db.projects.find((p) => p.project_id === lead.project_id);
+    const isOwningBuilder = Boolean(
+      leadProject && getBuilderIdsForUser(userId).includes(leadProject.builder_id)
+    );
+    if (!isStaff && !isOwningBuilder) {
+      res.status(403).json({ error: 'You can only record bookings for leads on your own projects.' });
       return;
     }
     if (db.bookings.some((b) => b.booking_ref === body.booking_ref)) {
@@ -3177,6 +6811,19 @@ apiRouter.post('/bookings/:id/milestones', requireAuth, requirePerm('manage_book
       res.status(404).json({ error: 'Booking not found.' });
       return;
     }
+    const userId = req.auth!.user_id;
+    const roles = getUserRoles(userId);
+    const isStaff =
+      roles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+      (roles.includes('ADMIN') && userHasPermission(userId, 'manage_bookings'));
+    const bookingProject = db.projects.find((p) => p.project_id === booking.project_id);
+    const isOwningBuilder = Boolean(
+      bookingProject && getBuilderIdsForUser(userId).includes(bookingProject.builder_id)
+    );
+    if (!isStaff && !isOwningBuilder) {
+      res.status(403).json({ error: 'You can only manage milestones for bookings on your own projects.' });
+      return;
+    }
     const body = z
       .object({
         milestone_type: z.enum(['BOOKING_TOKEN', 'ALLOTMENT_10PCT', 'AGREEMENT_20PCT', 'REGISTRATION']),
@@ -3202,6 +6849,322 @@ apiRouter.post('/bookings/:id/milestones', requireAuth, requirePerm('manage_book
   } catch (err) {
     if (handleZodError(err, res)) return;
     res.status(500).json({ error: 'Failed to add milestone.' });
+  }
+});
+
+apiRouter.post('/bookings/:id/record-payment', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const body = z
+      .object({
+        mode: z.enum(['ADD', 'SET']).default('ADD'),
+        amount: decimalString,
+        note: z.string().trim().max(220).optional().default(''),
+        transaction_id: z.string().trim().max(120).optional().default(''),
+        proof_filename: z.string().trim().max(160).optional().default(''),
+        proof_mime_type: z.string().trim().max(80).optional().default(''),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const userId = req.auth!.user_id;
+    const booking = db.bookings.find((b) => b.booking_id === req.params.id);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+
+    const project = db.projects.find((p) => p.project_id === booking.project_id);
+    const leadRecord = db.leads.find((l) => l.lead_id === booking.lead_id);
+    const roles = getUserRoles(userId);
+    const isStaff =
+      roles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+      userHasPermission(userId, 'manage_bookings') ||
+      userHasPermission(userId, 'manage_finance');
+    const isOwningBuilder = Boolean(project && getBuilderIdsForUser(userId).includes(project.builder_id));
+    const partnerId = getPartnerIdForUser(userId);
+    const isOwningPartner = Boolean(
+      partnerId && (leadRecord?.partner_id === partnerId || booking.booked_by_partner_id === partnerId)
+    );
+
+    if (!isStaff && !isOwningBuilder && !isOwningPartner) {
+      res.status(403).json({ error: 'Only staff, the project builder, or the owning partner can update client payments.' });
+      return;
+    }
+
+    if (booking.status === 'CANCELLED') {
+      res.status(409).json({ error: 'Cannot record payment on a cancelled booking.' });
+      return;
+    }
+
+    let safeProofFilename: string | null = null;
+    let safeProofUrl: string | null = null;
+    let safeProofMime: string | null = null;
+    if (body.proof_filename) {
+      if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp|pdf)$/i.test(body.proof_filename)) {
+        res.status(400).json({ error: 'Invalid payment proof file reference.' });
+        return;
+      }
+      const resolvedProof = path.resolve(PAYMENT_UPLOADS_DIR, body.proof_filename);
+      if (!resolvedProof.startsWith(PAYMENT_UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedProof)) {
+        res.status(400).json({ error: 'Uploaded payment proof file was not found. Please upload again.' });
+        return;
+      }
+      safeProofFilename = body.proof_filename;
+      safeProofUrl = `/api/payment-proofs/${body.proof_filename}`;
+      const ext = path.extname(body.proof_filename).toLowerCase();
+      safeProofMime = EXT_TO_MIME[ext] || body.proof_mime_type || 'application/octet-stream';
+    }
+
+    const saleVal = Number(booking.sale_value || 0);
+    const inputAmt = Number(parseDecimal(body.amount)) / 10_000;
+    const prevPaid = Number(booking.client_paid_amount || 0);
+    if (!Number.isFinite(inputAmt) || inputAmt < 0) {
+      res.status(400).json({ error: 'Payment amount must be zero or positive.' });
+      return;
+    }
+    if (body.mode === 'ADD' && inputAmt <= 0) {
+      res.status(400).json({ error: 'Payment amount to add must be greater than zero.' });
+      return;
+    }
+
+    const rawNextPaid = body.mode === 'SET' ? inputAmt : prevPaid + inputAmt;
+    if (saleVal > 0 && rawNextPaid > saleVal) {
+      res.status(400).json({
+        error: `Total paid amount cannot exceed the booking sale value (INR ${booking.sale_value}).`,
+      });
+      return;
+    }
+
+    const nextPaidStr = formatDecimal(parseDecimal(rawNextPaid.toFixed(2)));
+    const nextPaidPct =
+      saleVal > 0 ? Math.min(100, Math.round((rawNextPaid / saleVal) * 10000) / 100) : 0;
+    const releasePct = Math.max(
+      1,
+      Math.min(100, Math.round(Number(booking.commission_release_pct ?? project?.commission_release_pct ?? 25)))
+    );
+
+    const nowIso = new Date().toISOString();
+    const reachedThreshold = nextPaidPct >= releasePct;
+    const newlyEligible = reachedThreshold && !booking.commission_release_eligible;
+    const fullyPaid = saleVal > 0 && nextPaidPct >= 100;
+    const actorUser = db.users.find((u) => u.user_id === userId);
+    const actorRole = isStaff ? 'STAFF' : isOwningBuilder ? 'BUILDER' : 'PARTNER';
+
+    const historyEntry = {
+      payment_id: crypto.randomUUID(),
+      amount: formatDecimal(parseDecimal(inputAmt.toFixed(2))),
+      mode: body.mode,
+      total_after: nextPaidStr,
+      paid_pct_after: nextPaidPct,
+      note: body.note || (body.mode === 'ADD' ? 'Client payment received' : 'Total paid updated'),
+      transaction_id: body.transaction_id || null,
+      proof_url: safeProofUrl,
+      proof_filename: safeProofFilename,
+      proof_mime_type: safeProofMime,
+      recorded_at: nowIso,
+      recorded_by_name: actorUser?.full_name || 'Authorized User',
+      recorded_by_role: actorRole,
+    };
+    const prevHistory = Array.isArray(booking.payment_history) ? booking.payment_history : [];
+
+    const updatedBooking = await updateDoc(
+      'bookings',
+      (b) => b.booking_id === booking.booking_id,
+      (b) => ({
+        ...b,
+        client_paid_amount: nextPaidStr,
+        commission_release_pct: releasePct,
+        commission_release_eligible: reachedThreshold ? true : Boolean(b.commission_release_eligible),
+        commission_release_reached_at: newlyEligible ? nowIso : b.commission_release_reached_at || null,
+        commission_release_popup_seen_at: newlyEligible ? null : b.commission_release_popup_seen_at || null,
+        payment_status: fullyPaid ? 'PAID' : b.payment_status || 'PENDING',
+        status: fullyPaid ? 'SOLD' : b.status,
+        paid_at: fullyPaid ? b.paid_at || nowIso : b.paid_at || null,
+        payment_history: [historyEntry, ...prevHistory],
+      })
+    );
+
+    // Sync plot or unit status to SOLD when 100% paid
+    if (fullyPaid) {
+      if (booking.inventory_kind === 'PLOT' && booking.inventory_id) {
+        await updateDoc(
+          'plot_units',
+          (pl) => pl.plot_id === booking.inventory_id,
+          (pl) => ({ ...pl, status: 'SOLD', updated_at: nowIso })
+        );
+      } else if (booking.inventory_kind === 'UNIT' && booking.inventory_id) {
+        await updateDoc(
+          'tower_units',
+          (tu) => tu.unit_id === booking.inventory_id,
+          (tu) => ({ ...tu, status: 'SOLD', updated_at: nowIso })
+        );
+      } else {
+        await updateDoc(
+          'plot_units',
+          (pl) => pl.booking_id === booking.booking_id,
+          (pl) => ({ ...pl, status: 'SOLD', updated_at: nowIso })
+        );
+        await updateDoc(
+          'tower_units',
+          (tu) => tu.booking_id === booking.booking_id,
+          (tu) => ({ ...tu, status: 'SOLD', updated_at: nowIso })
+        );
+      }
+    }
+
+    const lead = db.leads.find((l) => l.lead_id === booking.lead_id);
+    const partner = lead
+      ? db.partner_profiles.find((p) => p.partner_id === lead.partner_id)
+      : booking.booked_by_partner_id
+      ? db.partner_profiles.find((p) => p.partner_id === booking.booked_by_partner_id)
+      : null;
+
+    if (newlyEligible && partner?.user_id) {
+      await appendDoc('notifications', {
+        _id: crypto.randomUUID(),
+        notification_id: crypto.randomUUID(),
+        user_id: partner.user_id,
+        channel: 'PUSH',
+        template_code: 'COMMISSION_RELEASE_READY',
+        summary: `Commission release milestone reached (${nextPaidPct}% paid, threshold ${releasePct}%) for ${booking.unit_ref} at ${project?.project_name || 'Project'}!`,
+        status: 'SENT',
+        sent_at: nowIso,
+      });
+    } else if (fullyPaid && partner?.user_id) {
+      await appendDoc('notifications', {
+        _id: crypto.randomUUID(),
+        notification_id: crypto.randomUUID(),
+        user_id: partner.user_id,
+        channel: 'PUSH',
+        template_code: 'PAYMENT_COMPLETED_SOLD',
+        summary: `Complete payment (100%) confirmed for ${booking.unit_ref}. Status changed to Sold.`,
+        status: 'SENT',
+        sent_at: nowIso,
+      });
+    }
+
+    await writeAudit(
+      userId,
+      'bookings',
+      booking.booking_id,
+      'CLIENT_PAYMENT_UPDATED',
+      { client_paid_amount: String(booking.client_paid_amount || '0.00'), status: booking.status },
+      { client_paid_amount: nextPaidStr, client_paid_pct: nextPaidPct, commission_release_eligible: reachedThreshold, status: updatedBooking?.status }
+    );
+
+    res.json({
+      booking: updatedBooking,
+      payment: resolveBookingPaymentMetrics(updatedBooking || booking, project),
+      newly_eligible: newlyEligible,
+      marked_sold: fullyPaid,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update client payment.' });
+  }
+});
+
+apiRouter.post('/bookings/:id/complete-payment', requireAuth, requirePerm('manage_bookings', 'OPS', 'FINANCE'), async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const booking = db.bookings.find((b) => b.booking_id === req.params.id);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    if (booking.payment_status === 'PAID' || booking.status === 'SOLD') {
+      res.status(409).json({ error: 'Payment is already marked complete (Sold) for this booking.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedBooking = await updateDoc(
+      'bookings',
+      (b) => b.booking_id === booking.booking_id,
+      (b) => ({
+        ...b,
+        payment_status: 'PAID',
+        status: 'SOLD',
+        paid_at: nowIso,
+        client_paid_amount: String(b.sale_value || '0.00'),
+        commission_release_eligible: true,
+        commission_release_reached_at: b.commission_release_reached_at || nowIso,
+        commission_release_popup_seen_at: b.commission_release_eligible ? b.commission_release_popup_seen_at : null,
+      })
+    );
+
+    if (booking.inventory_kind === 'PLOT' && booking.inventory_id) {
+      await updateDoc(
+        'plot_units',
+        (pl) => pl.plot_id === booking.inventory_id,
+        (pl) => ({ ...pl, status: 'SOLD', updated_at: nowIso })
+      );
+    } else if (booking.inventory_kind === 'UNIT' && booking.inventory_id) {
+      await updateDoc(
+        'tower_units',
+        (tu) => tu.unit_id === booking.inventory_id,
+        (tu) => ({ ...tu, status: 'SOLD', updated_at: nowIso })
+      );
+    } else {
+      // Fallback: sync any plot/unit linked by booking_id
+      await updateDoc(
+        'plot_units',
+        (pl) => pl.booking_id === booking.booking_id,
+        (pl) => ({ ...pl, status: 'SOLD', updated_at: nowIso })
+      );
+      await updateDoc(
+        'tower_units',
+        (tu) => tu.booking_id === booking.booking_id,
+        (tu) => ({ ...tu, status: 'SOLD', updated_at: nowIso })
+      );
+    }
+
+    const lead = db.leads.find((l) => l.lead_id === booking.lead_id);
+    const partner = lead
+      ? db.partner_profiles.find((p) => p.partner_id === lead.partner_id)
+      : booking.booked_by_partner_id
+      ? db.partner_profiles.find((p) => p.partner_id === booking.booked_by_partner_id)
+      : null;
+
+    await appendDoc('lead_events', {
+      _id: crypto.randomUUID(),
+      event_id: crypto.randomUUID(),
+      lead_id: booking.lead_id,
+      actor_user_id: req.auth!.user_id,
+      event_type: 'PAYMENT_COMPLETED',
+      from_status: booking.status,
+      to_status: 'SOLD',
+      note: `Complete payment received for ${booking.unit_ref} (${booking.booking_ref}). Inventory status changed to SOLD.`,
+      created_at: nowIso,
+    });
+
+    if (partner?.user_id) {
+      await appendDoc('notifications', {
+        _id: crypto.randomUUID(),
+        notification_id: crypto.randomUUID(),
+        user_id: partner.user_id,
+        channel: 'PUSH',
+        template_code: 'PAYMENT_COMPLETED_SOLD',
+        summary: `Complete payment confirmed for ${booking.unit_ref} (${booking.booking_ref}). Status changed from Booked to Sold.`,
+        status: 'SENT',
+        sent_at: nowIso,
+      });
+    }
+
+    await writeAudit(
+      req.auth!.user_id,
+      'bookings',
+      booking.booking_id,
+      'PAYMENT_COMPLETED_MARKED_SOLD',
+      { status: booking.status, payment_status: booking.payment_status || 'PENDING' },
+      { status: 'SOLD', payment_status: 'PAID', paid_at: nowIso }
+    );
+
+    const income = updatedBooking ? computePartnerBookingIncome(updatedBooking, lead, getDb()) : null;
+    res.json({ booking: updatedBooking, income });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to mark payment complete.' });
   }
 });
 
@@ -3243,7 +7206,10 @@ apiRouter.post('/bookings/:id/calculate-commission', requireAuth, requirePerm('m
         platformFeePct = formatDecimal(parseDecimal('100.00') - parseDecimal(partnerSharePct));
       }
     }
-    const tdsPct = String(lockedMv?.tds_pct || '5.00');
+    const partnerForTds = lead.partner_id
+      ? db.partner_profiles.find((p) => p.partner_id === lead.partner_id)
+      : null;
+    const tdsPct = resolvePartnerTdsInfo(partnerForTds).tds_pct;
 
     const snapshot = calculateCommissionSnapshot({
       rate_type: rateType,
@@ -3294,41 +7260,99 @@ apiRouter.post('/bookings/:id/calculate-commission', requireAuth, requirePerm('m
 
 apiRouter.get('/finance/summary', requireAuth, requirePerm('manage_finance', 'FINANCE', 'BUILDER', 'PARTNER'), (req: AuthedRequest, res) => {
   const db = getDb();
-  const commissions = db.commission_records.map((c) => {
+  const userId = req.auth!.user_id;
+  const roles = getUserRoles(userId);
+  const isStaff =
+    roles.some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
+    (roles.includes('ADMIN') && userHasPermission(userId, 'manage_finance'));
+  const builderIds = getBuilderIdsForUser(userId);
+  const partnerId = getPartnerIdForUser(userId);
+
+  if (!isStaff && builderIds.length === 0 && !partnerId) {
+    res.status(403).json({ error: 'No scoped finance ledger available for this account.' });
+    return;
+  }
+
+  const isBuilderScope = !isStaff && builderIds.length > 0 && !partnerId;
+  const isPartnerScope = !isStaff && Boolean(partnerId);
+
+  const rawCommissions = db.commission_records.filter((c) => {
+    if (isStaff) return true;
+    const booking = db.bookings.find((b) => b.booking_id === c.booking_id);
+    const lead = booking ? db.leads.find((l) => l.lead_id === booking.lead_id) : null;
+    const project = booking ? db.projects.find((p) => p.project_id === booking.project_id) : null;
+    if (isBuilderScope) return Boolean(project && builderIds.includes(project.builder_id));
+    if (isPartnerScope) return Boolean(lead && lead.partner_id === partnerId);
+    return false;
+  });
+
+  const allowedCommissionIds = new Set(rawCommissions.map((c) => c.commission_id));
+
+  const commissions = rawCommissions.map((c) => {
     const booking = db.bookings.find((b) => b.booking_id === c.booking_id);
     const lead = booking ? db.leads.find((l) => l.lead_id === booking.lead_id) : null;
     const project = booking ? db.projects.find((p) => p.project_id === booking.project_id) : null;
     const mv = db.mandate_versions.find((v) => v.mandate_version_id === c.mandate_version_id);
     const partner = lead ? db.partner_profiles.find((p) => p.partner_id === lead.partner_id) : null;
-    const receivedSum = sumDec(
-      db.builder_receipts.filter((r) => r.commission_id === c.commission_id).map((r) => r.amount_received)
-    );
+    const receivedSum = isPartnerScope
+      ? '0.00'
+      : sumDec(
+          db.builder_receipts
+            .filter((r) => r.commission_id === c.commission_id)
+            .map((r) => r.amount_received)
+        );
     return {
       ...c,
       booking_ref: booking?.booking_ref || '',
       unit_ref: booking?.unit_ref || '',
       project_name: project?.project_name || '',
       builder_id: project?.builder_id || '',
-      partner_id: partner?.partner_id || '',
-      partner_name: partner?.display_name || '',
+      partner_id: isBuilderScope ? '' : partner?.partner_id || '',
+      partner_name: isBuilderScope ? 'DealKarta Protected Partner' : partner?.display_name || '',
       mandate_version_no: mv?.version_no || null,
       total_received: receivedSum,
     };
   });
 
-  const statements = db.builder_commission_statements.map((s) => ({
+  const rawStatements = isStaff
+    ? db.builder_commission_statements
+    : isBuilderScope
+    ? db.builder_commission_statements.filter((s) => builderIds.includes(s.builder_id))
+    : [];
+
+  const statements = rawStatements.map((s) => ({
     ...s,
     builder_name: db.builders.find((b) => b.builder_id === s.builder_id)?.brand_name || '',
   }));
 
-  const receipts = db.builder_receipts.map((r) => ({
+  const rawReceipts = isStaff
+    ? db.builder_receipts
+    : isBuilderScope
+    ? db.builder_receipts.filter((r) => builderIds.includes(r.builder_id))
+    : [];
+
+  const receipts = rawReceipts.map((r) => ({
     ...r,
     builder_name: db.builders.find((b) => b.builder_id === r.builder_id)?.brand_name || '',
   }));
 
-  const payables = db.partner_payables.map((p) => {
+  const rawPayables = isStaff
+    ? db.partner_payables
+    : isPartnerScope
+    ? db.partner_payables.filter((p) => p.partner_id === partnerId)
+    : [];
+
+  const allowedPayableIds = new Set(rawPayables.map((p) => p.payable_id));
+
+  const payouts = isStaff
+    ? db.payout_transactions
+    : isPartnerScope
+    ? db.payout_transactions.filter((t) => allowedPayableIds.has(t.payable_id))
+    : [];
+
+  const payables = rawPayables.map((p) => {
     const paidSum = sumDec(
-      db.payout_transactions
+      payouts
         .filter((t) => t.payable_id === p.payable_id && t.status === 'SETTLED')
         .map((t) => t.amount)
     );
@@ -3339,26 +7363,34 @@ apiRouter.get('/finance/summary', requireAuth, requirePerm('manage_finance', 'FI
     };
   });
 
-  const adjustments = db.commission_adjustments.map((a) => ({
+  const rawAdjustments = isStaff
+    ? db.commission_adjustments
+    : isPartnerScope
+    ? db.commission_adjustments.filter((a) => allowedCommissionIds.has(a.commission_id))
+    : [];
+
+  const adjustments = rawAdjustments.map((a) => ({
     ...a,
     approved_by_name: db.users.find((u) => u.user_id === a.approved_by)?.full_name || 'Approver',
   }));
 
   res.json({
     totals: {
-      gross_entitlement: sumDec(db.commission_records.map((c) => c.gross_commission)),
-      builder_received: sumDec(db.builder_receipts.map((r) => r.amount_received)),
-      partner_payable_net: sumDec(db.partner_payables.map((p) => p.net_amount)),
+      gross_entitlement: isPartnerScope
+        ? sumDec(rawCommissions.map((c) => c.partner_amount))
+        : sumDec(rawCommissions.map((c) => c.gross_commission)),
+      builder_received: sumDec(rawReceipts.map((r) => r.amount_received)),
+      partner_payable_net: sumDec(rawPayables.map((p) => p.net_amount)),
       payouts_settled: sumDec(
-        db.payout_transactions.filter((t) => t.status === 'SETTLED').map((t) => t.amount)
+        payouts.filter((t) => t.status === 'SETTLED').map((t) => t.amount)
       ),
     },
     commission_records: commissions,
     builder_commission_statements: statements,
     builder_receipts: receipts,
     partner_payables: payables,
-    payout_batches: db.payout_batches,
-    payout_transactions: db.payout_transactions,
+    payout_batches: isStaff ? db.payout_batches : [],
+    payout_transactions: payouts,
     commission_adjustments: adjustments,
   });
 });
@@ -3385,6 +7417,20 @@ apiRouter.post('/finance/statements', requireAuth, requirePerm('manage_finance',
     }
     const booking = db.bookings.find((b) => b.booking_id === com.booking_id);
     const project = booking ? db.projects.find((p) => p.project_id === booking.project_id) : null;
+    const userId = req.auth!.user_id;
+    const roles = getUserRoles(userId);
+    const isStaff =
+      roles.some((r) => r === 'MASTER' || r === 'FINANCE') ||
+      (roles.includes('ADMIN') && userHasPermission(userId, 'manage_finance'));
+    const isOwningBuilder = Boolean(
+      project && getBuilderIdsForUser(userId).includes(project.builder_id)
+    );
+    if (!isStaff && !isOwningBuilder) {
+      res.status(403).json({
+        error: 'You can only submit commission statements for your own projects.',
+      });
+      return;
+    }
     const confirmedFmt = formatDecimal(parseDecimal(body.confirmed_amount));
     const matches = compareDec(confirmedFmt, com.gross_commission) === 0;
 
@@ -3474,7 +7520,6 @@ apiRouter.post('/finance/payables', requireAuth, requirePerm('manage_finance', '
     const body = z
       .object({
         commission_id: z.string().min(1),
-        tds_pct: decimalString.default('5.00'),
       })
       .parse(req.body);
 
@@ -3495,16 +7540,13 @@ apiRouter.post('/finance/payables', requireAuth, requirePerm('manage_finance', '
       return;
     }
 
-    const mv = db.mandate_versions.find((v) => v.mandate_version_id === com.mandate_version_id);
-    const calc = calculateCommissionSnapshot({
-      rate_type: 'FIXED',
-      rate_value: String(com.gross_commission),
-      calculation_basis: 'UNIT',
-      partner_share_pct: String(mv?.partner_share_pct || '90.00'),
-      platform_fee_pct: String(mv?.platform_fee_pct || '10.00'),
-      eligible_base: String(com.eligible_base),
-      tds_pct: body.tds_pct,
-    });
+    const partner = lead.partner_id
+      ? db.partner_profiles.find((p) => p.partner_id === lead.partner_id)
+      : null;
+    const tdsInfo = resolvePartnerTdsInfo(partner);
+    const amountDue = String(com.partner_amount);
+    const taxWithheld = pctOf(amountDue, tdsInfo.tds_pct);
+    const netAmount = subDec(amountDue, taxWithheld);
 
     const payableId = crypto.randomUUID();
     const payable = await appendDoc('partner_payables', {
@@ -3512,15 +7554,19 @@ apiRouter.post('/finance/payables', requireAuth, requirePerm('manage_finance', '
       payable_id: payableId,
       commission_id: com.commission_id,
       partner_id: lead.partner_id,
-      amount_due: String(com.partner_amount),
-      tax_withheld: calc.tds_withheld,
-      net_amount: calc.net_partner_payable,
+      amount_due: amountDue,
+      tax_withheld: taxWithheld,
+      tds_pct: tdsInfo.tds_pct,
+      net_amount: netAmount,
       status: 'APPROVED',
       created_at: new Date().toISOString(),
     });
 
-    await writeAudit(req.auth!.user_id, 'partner_payables', payableId, 'PAYABLE_APPROVED', null, payable);
-    res.status(201).json({ payable });
+    await writeAudit(req.auth!.user_id, 'partner_payables', payableId, 'PAYABLE_APPROVED', null, {
+      ...payable,
+      tds_reason: tdsInfo.reason,
+    });
+    res.status(201).json({ payable, tds_pct: tdsInfo.tds_pct, tds_info: tdsInfo });
   } catch (err) {
     if (handleZodError(err, res)) return;
     res.status(500).json({ error: 'Failed to create partner payable.' });
@@ -3672,30 +7718,123 @@ apiRouter.get('/admin/overview', requireAuth, (req: AuthedRequest, res) => {
   const pendingProjects = db.projects
     .filter((p) => p.status === 'PENDING_APPROVAL' || p.status === 'REJECTED')
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-    .map((p) => ({
-      project_id: p.project_id,
-      project_name: p.project_name,
-      builder_name: db.builders.find((b) => b.builder_id === p.builder_id)?.brand_name || 'Developer',
-      city: p.city,
-      category: p.category,
-      rera_ref: p.rera_ref,
-      status: p.status,
-      approval_note: p.approval_note || '',
-      created_at: p.created_at,
-    }));
+    .map((p) => {
+      const builder = db.builders.find((b) => b.builder_id === p.builder_id);
+      const mediaRows: Record<string, any>[] = db.project_media
+        .filter((m) => m.project_id === p.project_id)
+        .map((m) => ({
+          ...m,
+          url: m.storage_key || m.asset_url || '',
+        }));
+      return {
+        project_id: p.project_id,
+        project_name: p.project_name,
+        builder_id: p.builder_id,
+        builder_name: builder?.brand_name || 'Developer',
+        builder_verification: builder?.verification_status || 'PENDING',
+        city: p.city,
+        address: p.address || '',
+        summary: p.summary || '',
+        cover_image_url: p.cover_image_url || '',
+        category: p.category,
+        rera_ref: p.rera_ref,
+        status: p.status,
+        approval_note: p.approval_note || '',
+        approval_checklist: p.approval_checklist || null,
+        photos: mediaRows.filter((m) => m.media_type === 'PHOTO'),
+        brochures: mediaRows.filter((m) => m.media_type === 'BROCHURE'),
+        created_at: p.created_at,
+      };
+    });
+
+  const canVerify =
+    isMaster || isOpsOrFinance || userHasPermission(userId, 'manage_verifications');
+  const canManageProjects =
+    isMaster || isOpsOrFinance || userHasPermission(userId, 'manage_projects') || canVerify;
+  const canManageTickets =
+    isMaster || isOpsOrFinance || userHasPermission(userId, 'manage_tickets');
 
   res.json({
-    partners: db.partner_profiles,
-    agencies: db.agencies,
-    builders: db.builders,
-    pending_projects: pendingProjects,
-    support_tickets: db.support_tickets.map((t) => ({
-      ...t,
-      raised_by_name: db.users.find((u) => u.user_id === t.raised_by)?.full_name || 'User',
-    })),
-    notifications: [...db.notifications].sort(
-      (a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime()
-    ),
+    partners: canVerify
+      ? db.partner_profiles
+          .map((p): Record<string, any> => {
+            const linkedUser = db.users.find((u) => u.user_id === p.user_id);
+            const docs = Array.isArray(p.kyc_documents) ? p.kyc_documents : [];
+            return {
+              ...p,
+              email: linkedUser?.email || null,
+              mobile: linkedUser?.mobile || null,
+              kyc_submitted_at: p.kyc_submitted_at || null,
+              kyc_doc_count: docs.length,
+              kyc_documents: docs,
+              created_at: p.created_at || null,
+            };
+          })
+          .sort((a, b) => {
+            const rank = (p: Record<string, any>) => {
+              if (p.kyc_status === 'PENDING' && p.kyc_submitted_at) return 0;
+              if (p.kyc_status === 'PENDING') return 1;
+              if (p.kyc_status === 'REJECTED') return 2;
+              return 3;
+            };
+            const diff = rank(a) - rank(b);
+            if (diff !== 0) return diff;
+            return (
+              new Date(b.kyc_submitted_at || b.created_at || 0).getTime() -
+              new Date(a.kyc_submitted_at || a.created_at || 0).getTime()
+            );
+          })
+      : [],
+    agencies: canVerify ? db.agencies : [],
+    builders: canVerify || canManageProjects ? db.builders : [],
+    pending_projects: canManageProjects ? pendingProjects : [],
+    pending_project_changes: canManageProjects
+      ? (db.project_change_requests || [])
+          .filter((r) => r.status === 'PENDING' || r.status === 'REJECTED')
+          .sort((a, b) => {
+            if (a.status !== b.status) return a.status === 'PENDING' ? -1 : 1;
+            return new Date(b.submitted_at || 0).getTime() - new Date(a.submitted_at || 0).getTime();
+          })
+          .map((r) => {
+            const proj = db.projects.find((p) => p.project_id === r.project_id);
+            const builder = db.builders.find((b) => b.builder_id === r.builder_id);
+            const submitter = db.users.find((u) => u.user_id === r.submitted_by);
+            const reviewer = r.reviewed_by ? db.users.find((u) => u.user_id === r.reviewed_by) : null;
+            return {
+              change_request_id: r.change_request_id,
+              project_id: r.project_id,
+              project_name: proj?.project_name || String(r.previous?.project_name || 'Project'),
+              builder_id: r.builder_id,
+              builder_name: builder?.brand_name || 'Developer',
+              city: proj?.city || String(r.previous?.city || ''),
+              category: proj?.category || String(r.previous?.category || ''),
+              rera_ref: proj?.rera_ref || String(r.previous?.rera_ref || ''),
+              submitted_by: r.submitted_by,
+              submitted_by_name: submitter?.full_name || 'Builder',
+              status: r.status,
+              previous: r.previous || {},
+              changes: r.changes || {},
+              review_note: r.review_note || '',
+              reviewed_by_name: reviewer?.full_name || null,
+              reviewed_at: r.reviewed_at || null,
+              submitted_at: r.submitted_at,
+              updated_at: r.updated_at,
+            };
+          })
+      : [],
+    support_tickets: canManageTickets
+      ? db.support_tickets.map((t) => ({
+          ...t,
+          raised_by_name: db.users.find((u) => u.user_id === t.raised_by)?.full_name || 'User',
+        }))
+      : [],
+    notifications: isMaster || isOpsOrFinance
+      ? [...db.notifications].sort(
+          (a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime()
+        )
+      : [...db.notifications]
+          .filter((n) => n.user_id === userId)
+          .sort((a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime()),
     audit_logs: canViewAudit
       ? [...db.audit_logs]
           .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
@@ -3704,6 +7843,199 @@ apiRouter.get('/admin/overview', requireAuth, (req: AuthedRequest, res) => {
             actor_name: db.users.find((u) => u.user_id === a.actor_user_id)?.full_name || 'Platform Master',
           }))
       : [],
+  });
+});
+
+apiRouter.post('/admin/project-change-requests/:id/approve', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canApproveProjectChanges(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to approve project changes.' });
+    return;
+  }
+  try {
+    const body = z
+      .object({
+        note: z.string().trim().max(400).optional(),
+      })
+      .parse(req.body || {});
+
+    const db = getDb();
+    const changeReq = (db.project_change_requests || []).find(
+      (r) => r.change_request_id === req.params.id
+    );
+    if (!changeReq) {
+      res.status(404).json({ error: 'Project change request not found.' });
+      return;
+    }
+    if (changeReq.status !== 'PENDING') {
+      res.status(409).json({ error: `This change request has already been ${changeReq.status.toLowerCase()}.` });
+      return;
+    }
+
+    const project = db.projects.find((p) => p.project_id === changeReq.project_id);
+    if (!project) {
+      res.status(404).json({ error: 'Linked project no longer exists.' });
+      return;
+    }
+
+    const changes = changeReq.changes && typeof changeReq.changes === 'object' ? changeReq.changes : {};
+    const { updatedProject } = await applyProjectChangesToLive(project, changes, req.auth!.user_id, db);
+    const nowIso = new Date().toISOString();
+
+    const updatedReq = await updateDoc(
+      'project_change_requests',
+      (r) => r.change_request_id === changeReq.change_request_id,
+      (r) => ({
+        ...r,
+        status: 'APPROVED',
+        review_note: body.note || '',
+        reviewed_by: req.auth!.user_id,
+        reviewed_at: nowIso,
+        updated_at: nowIso,
+      })
+    );
+
+    await writeAudit(
+      req.auth!.user_id,
+      'project_change_requests',
+      changeReq.change_request_id,
+      'PROJECT_CHANGE_APPROVED',
+      changeReq.previous || {},
+      changes
+    );
+
+    if (changeReq.submitted_by) {
+      await appendDoc('notifications', {
+        _id: crypto.randomUUID(),
+        notification_id: crypto.randomUUID(),
+        user_id: changeReq.submitted_by,
+        channel: 'PUSH',
+        template_code: 'PROJECT_CHANGE_APPROVED',
+        summary: `Your requested updates for "${updatedProject?.project_name || project.project_name}" have been approved and published live.${body.note ? ` Note: ${body.note}` : ''}`,
+        status: 'SENT',
+        sent_at: nowIso,
+      });
+    }
+
+    res.json({
+      change_request: updatedReq,
+      project: updatedProject ? hydrateProjectCard(updatedProject, true) : null,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    if (err instanceof Error && err.message.includes('MRP per sq yd')) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to approve project changes.' });
+  }
+});
+
+apiRouter.post('/admin/project-change-requests/:id/reject', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canApproveProjectChanges(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to reject project changes.' });
+    return;
+  }
+  try {
+    const body = z
+      .object({
+        note: z.string().trim().max(400).optional(),
+      })
+      .parse(req.body || {});
+
+    const db = getDb();
+    const changeReq = (db.project_change_requests || []).find(
+      (r) => r.change_request_id === req.params.id
+    );
+    if (!changeReq) {
+      res.status(404).json({ error: 'Project change request not found.' });
+      return;
+    }
+    if (changeReq.status !== 'PENDING') {
+      res.status(409).json({ error: `This change request has already been ${changeReq.status.toLowerCase()}.` });
+      return;
+    }
+
+    const project = db.projects.find((p) => p.project_id === changeReq.project_id);
+    const nowIso = new Date().toISOString();
+
+    const updatedReq = await updateDoc(
+      'project_change_requests',
+      (r) => r.change_request_id === changeReq.change_request_id,
+      (r) => ({
+        ...r,
+        status: 'REJECTED',
+        review_note: body.note || '',
+        reviewed_by: req.auth!.user_id,
+        reviewed_at: nowIso,
+        updated_at: nowIso,
+      })
+    );
+
+    await writeAudit(
+      req.auth!.user_id,
+      'project_change_requests',
+      changeReq.change_request_id,
+      'PROJECT_CHANGE_REJECTED',
+      changeReq.previous || {},
+      { status: 'REJECTED', note: body.note || '' }
+    );
+
+    if (changeReq.submitted_by) {
+      await appendDoc('notifications', {
+        _id: crypto.randomUUID(),
+        notification_id: crypto.randomUUID(),
+        user_id: changeReq.submitted_by,
+        channel: 'PUSH',
+        template_code: 'PROJECT_CHANGE_REJECTED',
+        summary: `Your requested updates for "${project?.project_name || 'project'}" were rejected. Live details remain unchanged.${body.note ? ` Reason: ${body.note}` : ''}`,
+        status: 'SENT',
+        sent_at: nowIso,
+      });
+    }
+
+    res.json({ change_request: updatedReq });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to reject project changes.' });
+  }
+});
+
+apiRouter.get('/admin/partners/:partnerId', requireAuth, (req: AuthedRequest, res) => {
+  if (!canViewPartnerKyc(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to inspect partner KYC profiles.' });
+    return;
+  }
+  const db = getDb();
+  const partner = db.partner_profiles.find((p) => p.partner_id === req.params.partnerId);
+  if (!partner) {
+    res.status(404).json({ error: 'Partner not found.' });
+    return;
+  }
+  const linkedUser = db.users.find((u) => u.user_id === partner.user_id);
+  const partnerLeads = db.leads.filter((l) => l.partner_id === partner.partner_id);
+  const partnerLeadIds = new Set(partnerLeads.map((l) => l.lead_id));
+  const bookingsCount = db.bookings.filter((b) => partnerLeadIds.has(b.lead_id)).length;
+  const kycDocs = Array.isArray(partner.kyc_documents) ? partner.kyc_documents : [];
+
+  res.json({
+    partner: {
+      partner_id: partner.partner_id,
+      user_id: partner.user_id,
+      display_name: partner.display_name,
+      full_name: linkedUser?.full_name || partner.display_name,
+      email: linkedUser?.email || null,
+      mobile: linkedUser?.mobile || null,
+      partner_type: partner.partner_type,
+      kyc_status: partner.kyc_status,
+      pan_ref: partner.pan_ref || null,
+      gst_ref: partner.gst_ref || null,
+      rera_ref: partner.rera_ref || null,
+      referral_code: getPartnerReferralCode(partner),
+      created_at: partner.created_at,
+      leads_count: partnerLeads.length,
+      bookings_count: bookingsCount,
+      kyc_documents: kycDocs,
+    },
   });
 });
 
@@ -3763,7 +8095,7 @@ function buildBuilderSummary(builder: Record<string, any>) {
     verification_status: builder.verification_status,
     created_at: builder.created_at,
     project_count: builderProjects.length,
-    active_project_count: builderProjects.filter((p) => p.status === 'ACTIVE').length,
+    active_project_count: builderProjects.filter((p) => isProjectPubliclyLive(p, db)).length,
     pending_project_count: builderProjects.filter((p) => p.status === 'PENDING_APPROVAL').length,
     stats: computeInventoryStats([...plotStatuses, ...unitStatuses]),
   };
@@ -3821,6 +8153,7 @@ apiRouter.get('/admin/builders/:builderId', requireAuth, (req: AuthedRequest, re
           updated_at: pl.updated_at || pl.created_at,
         });
       }
+      const resolvedMrp = p.mrp_per_sqyd ?? p.price_per_sqyd ?? null;
       return {
         project_id: p.project_id,
         project_name: p.project_name,
@@ -3829,7 +8162,9 @@ apiRouter.get('/admin/builders/:builderId', requireAuth, (req: AuthedRequest, re
         city: p.city,
         rera_ref: p.rera_ref,
         status: p.status,
-        price_per_sqyd: p.price_per_sqyd ? String(p.price_per_sqyd) : null,
+        price_per_sqyd: resolvedMrp ? String(resolvedMrp) : null,
+        mrp_per_sqyd: resolvedMrp ? String(resolvedMrp) : null,
+        freelancer_rate_per_sqyd: p.freelancer_rate_per_sqyd ? String(p.freelancer_rate_per_sqyd) : null,
         stats: computeInventoryStats(plots.map((pl) => String(pl.status))),
       };
     }
@@ -3874,10 +8209,31 @@ apiRouter.get('/admin/builders/:builderId', requireAuth, (req: AuthedRequest, re
     };
   });
 
+  const projectNameMap = new Map(builderProjects.map((p) => [p.project_id, p.project_name]));
+  const managers = (db.builder_managers || [])
+    .filter((m) => m.builder_id === builder.builder_id)
+    .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
+    .map((m) => {
+      const pids: string[] = Array.isArray(m.project_ids) ? m.project_ids : [];
+      return {
+        manager_id: m.manager_id,
+        builder_id: m.builder_id,
+        project_ids: pids,
+        project_names: pids.map((pid) => projectNameMap.get(pid)).filter(Boolean),
+        full_name: m.full_name,
+        designation: m.designation || 'Sales & Closing Manager',
+        mobile: m.mobile,
+        email: m.email,
+        is_active: m.is_active !== false,
+        created_at: m.created_at,
+      };
+    });
+
   res.json({
     builder: buildBuilderSummary(builder),
     projects: projectsOut,
     items,
+    managers,
   });
 });
 
@@ -3888,8 +8244,34 @@ apiRouter.post('/admin/verify', requireAuth, requirePerm('manage_verifications',
         entity_type: z.enum(['PARTNER', 'BUILDER', 'AGENCY']),
         entity_id: z.string().min(1),
         status: z.enum(['VERIFIED', 'REJECTED']),
+        checklist: approvalChecklistSchema.optional(),
       })
       .parse(req.body);
+
+    const userId = req.auth!.user_id;
+    const nowIso = new Date().toISOString();
+
+    if (body.entity_type === 'BUILDER' && body.status === 'VERIFIED') {
+      const cl = body.checklist;
+      if (!cl || !cl.agreement_signed || !cl.brochure_uploaded || !cl.payment_done) {
+        res.status(400).json({
+          error:
+            'Please check Agreement signed, Brochure uploaded, and Payment done before verifying this builder.',
+        });
+        return;
+      }
+    }
+
+    const checklistPayload =
+      body.entity_type === 'BUILDER' && body.checklist
+        ? {
+            agreement_signed: Boolean(body.checklist.agreement_signed),
+            brochure_uploaded: Boolean(body.checklist.brochure_uploaded),
+            payment_done: Boolean(body.checklist.payment_done),
+            checked_by: userId,
+            checked_at: nowIso,
+          }
+        : undefined;
 
     let updated: Record<string, any> | null = null;
     if (body.entity_type === 'PARTNER') {
@@ -3901,6 +8283,7 @@ apiRouter.post('/admin/verify', requireAuth, requirePerm('manage_verifications',
       updated = await updateDoc('builders', (b) => b.builder_id === body.entity_id, (b) => ({
         ...b,
         verification_status: body.status,
+        verification_checklist: checklistPayload ?? b.verification_checklist ?? null,
       }));
     } else {
       updated = await updateDoc('agencies', (a) => a.agency_id === body.entity_id, (a) => ({
@@ -3914,7 +8297,14 @@ apiRouter.post('/admin/verify', requireAuth, requirePerm('manage_verifications',
       return;
     }
 
-    await writeAudit(req.auth!.user_id, body.entity_type.toLowerCase(), body.entity_id, `VERIFICATION_${body.status}`, null, { status: body.status });
+    await writeAudit(
+      userId,
+      body.entity_type.toLowerCase(),
+      body.entity_id,
+      `VERIFICATION_${body.status}`,
+      null,
+      { status: body.status, ...(checklistPayload ? { checklist: checklistPayload } : {}) }
+    );
     await saveCollections('audit_logs');
     res.json({ updated });
   } catch (err) {
@@ -4002,38 +8392,48 @@ apiRouter.get('/leaderboard', attachOptionalAuth, (req: AuthedRequest, res) => {
     year: 'numeric',
   });
 
-  const rows = db.partner_profiles
-    .map((partner) => {
-      const partnerLeads = db.leads.filter((l) => l.partner_id === partner.partner_id);
-      const partnerLeadIds = new Set(partnerLeads.map((l) => l.lead_id));
-      const partnerBookings = db.bookings.filter(
-        (b) => partnerLeadIds.has(b.lead_id) && b.status !== 'CANCELLED'
-      );
+  const allMapped = db.partner_profiles.map((partner) => {
+    const partnerLeads = db.leads.filter((l) => l.partner_id === partner.partner_id);
+    const partnerLeadIds = new Set(partnerLeads.map((l) => l.lead_id));
+    const partnerBookings = db.bookings.filter(
+      (b) => partnerLeadIds.has(b.lead_id) && b.status !== 'CANCELLED'
+    );
 
-      const agency = db.agencies.find((a) => a.owner_user_id === partner.user_id);
-      const leadProject =
-        partnerLeads.length > 0
-          ? db.projects.find((p) => p.project_id === partnerLeads[0].project_id)
-          : null;
-      const city = agency?.city || leadProject?.city || 'India';
-      const region = CITY_REGION[city.toLowerCase()] || 'India';
-      const tierInfo = tierProgram.enabled
-        ? resolvePartnerTier(partnerBookings.length, tierProgram)
-        : { current: null, next: null, remaining: 0 };
+    const agency = db.agencies.find((a) => a.owner_user_id === partner.user_id);
+    const leadProject =
+      partnerLeads.length > 0
+        ? db.projects.find((p) => p.project_id === partnerLeads[0].project_id)
+        : null;
+    const city = agency?.city || leadProject?.city || 'India';
+    const region = CITY_REGION[city.toLowerCase()] || city || 'India';
+    const tierInfo = tierProgram.enabled
+      ? resolvePartnerTier(partnerBookings.length, tierProgram)
+      : { current: null, next: null, remaining: 0 };
 
-      return {
-        partner_id: partner.partner_id,
-        first_name: partner.display_name.split('·')[0].trim(),
-        city,
-        region,
-        kyc_status: partner.kyc_status,
-        bookings: partnerBookings.length,
-        leads: partnerLeads.length,
-        tier_code: tierInfo.current?.code || null,
-        tier_name: tierInfo.current?.name || null,
-        tier_share_pct: isAuthed && tierInfo.current ? String(tierInfo.current.share_pct) : null,
-      };
-    })
+    return {
+      partner_id: partner.partner_id,
+      first_name: partner.display_name.split('·')[0].trim(),
+      city,
+      region,
+      kyc_status: partner.kyc_status,
+      bookings: partnerBookings.length,
+      leads: partnerLeads.length,
+      tier_code: tierInfo.current?.code || null,
+      tier_name: tierInfo.current?.name || null,
+      tier_share_pct: isAuthed && tierInfo.current ? String(tierInfo.current.share_pct) : null,
+    };
+  });
+
+  const availableRegions = Array.from(
+    new Set(
+      [
+        ...allMapped.map((r) => r.region),
+        ...db.projects.map((p) => CITY_REGION[String(p.city || '').toLowerCase()] || p.city),
+      ].filter((r) => r && r !== 'India')
+    )
+  ).sort((a, b) => a.localeCompare(b));
+
+  const rows = allMapped
     .filter((r) => (!regionFilter ? true : r.region.toLowerCase() === regionFilter))
     .sort((a, b) => b.bookings - a.bookings || b.leads - a.leads)
     .map((r, idx) => ({ ...r, rank: idx + 1 }));
@@ -4042,6 +8442,7 @@ apiRouter.get('/leaderboard', attachOptionalAuth, (req: AuthedRequest, res) => {
     month: monthLabel,
     tier_program_enabled: tierProgram.enabled,
     rates_hidden: !isAuthed,
+    available_regions: availableRegions,
     rows,
   });
 });

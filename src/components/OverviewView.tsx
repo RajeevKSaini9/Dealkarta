@@ -22,6 +22,9 @@ interface OverviewViewProps {
   isAuthed: boolean;
   isMaster?: boolean;
   bootstrapAvailable?: boolean;
+  hideDashboard?: boolean;
+  hideBlueprint?: boolean;
+  hideLeaderboard?: boolean;
   onNavigate: (tab: string) => void;
   onSelectProject: (project: ProjectCard) => void;
   onOpenAuth: () => void;
@@ -70,6 +73,9 @@ export function OverviewView({
   isAuthed,
   isMaster,
   bootstrapAvailable,
+  hideDashboard,
+  hideBlueprint,
+  hideLeaderboard,
   onNavigate,
   onSelectProject,
   onOpenAuth,
@@ -147,10 +153,6 @@ export function OverviewView({
                 {data.counts.projects} RERA-verified projects
               </span>
               <span className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-4 w-4 text-[#F5D061]" />
-                {data.counts.entities} blueprint entities
-              </span>
-              <span className="flex items-center gap-1.5">
                 <Wallet className="h-4 w-4 text-[#F5D061]" />
                 Zero joining fee
               </span>
@@ -190,14 +192,16 @@ export function OverviewView({
 
             <div className="relative mt-6 flex flex-col gap-2.5">
               {isAuthed ? (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('dashboard')}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#EE2A24] px-6 py-3 text-sm font-bold text-white transition-colors hover:bg-[#C81E19]"
-                >
-                  <span>Open Partner Dashboard</span>
-                  <ArrowRight className="h-4 w-4" />
-                </button>
+                !hideDashboard && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('dashboard')}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#EE2A24] px-6 py-3 text-sm font-bold text-white transition-colors hover:bg-[#C81E19]"
+                  >
+                    <span>Open Partner Dashboard</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                )
               ) : (
                 <button
                   type="button"
@@ -575,30 +579,32 @@ export function OverviewView({
         ) : null}
 
         {/* 6. This month's top dealmakers */}
-        <section className="grid items-start gap-8 lg:grid-cols-12">
-          <div className="space-y-4 lg:col-span-5">
-            <p className="text-xs font-bold uppercase tracking-wider text-[#EE2A24]">
-              Monthly leaderboard
-            </p>
-            <h2 className="text-3xl font-extrabold tracking-tight text-[#0F172A]">
-              This month&apos;s top dealmakers
-            </h2>
-            <p className="text-sm leading-relaxed text-slate-600">
-              Live standings calculated directly from verified bookings and registered leads in the shared DealKarta MERN database.
-            </p>
-            <button
-              type="button"
-              onClick={() => onNavigate('leaderboard')}
-              className="inline-flex items-center gap-2 rounded-full bg-[#0F172A] px-6 py-2.5 text-sm font-bold text-white transition-colors hover:bg-slate-800"
-            >
-              <span>View full leaderboard</span>
-              <ArrowRight className="h-4 w-4" />
-            </button>
-          </div>
-          <div className="lg:col-span-7">
-            <LeaderboardTable limit={5} compact isAuthed={isAuthed} />
-          </div>
-        </section>
+        {!hideLeaderboard && (
+          <section className="grid items-start gap-8 lg:grid-cols-12">
+            <div className="space-y-4 lg:col-span-5">
+              <p className="text-xs font-bold uppercase tracking-wider text-[#EE2A24]">
+                Monthly leaderboard
+              </p>
+              <h2 className="text-3xl font-extrabold tracking-tight text-[#0F172A]">
+                This month&apos;s top dealmakers
+              </h2>
+              <p className="text-sm leading-relaxed text-slate-600">
+                Live standings calculated directly from verified bookings and registered leads in the shared DealKarta MERN database.
+              </p>
+              <button
+                type="button"
+                onClick={() => onNavigate('leaderboard')}
+                className="inline-flex items-center gap-2 rounded-full bg-[#0F172A] px-6 py-2.5 text-sm font-bold text-white transition-colors hover:bg-slate-800"
+              >
+                <span>View full leaderboard</span>
+                <ArrowRight className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="lg:col-span-7">
+              <LeaderboardTable limit={5} compact isAuthed={isAuthed} />
+            </div>
+          </section>
+        )}
 
         {/* 7. Bottom Conversion CTA: Your network. Our inventory. */}
         <section className="relative overflow-hidden rounded-3xl bg-[#0F172A] px-6 py-12 text-center text-white sm:px-10 md:py-16">
@@ -612,23 +618,34 @@ export function OverviewView({
               </span>
             </h2>
             <p className="text-sm text-slate-300 sm:text-base">
-              Join DealKarta free, inspect all {data.counts.entities} blueprint entities, or sign in to submit protected leads and track auditable commissions.
+              Join DealKarta free to explore verified projects across cities, submit protected leads, and track auditable commissions.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => (isAuthed ? onNavigate('dashboard') : onOpenAuth())}
-                className="rounded-full bg-[#EE2A24] px-8 py-3 text-sm font-bold text-white transition-colors hover:bg-[#C81E19]"
-              >
-                {isAuthed ? 'Open Dashboard' : 'Join DealKarta Free'}
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('erd')}
-                className="rounded-full border border-white/25 bg-white/10 px-8 py-3 text-sm font-bold text-white transition-colors hover:bg-white/20"
-              >
-                Inspect Blueprint
-              </button>
+              {!isAuthed ? (
+                <button
+                  type="button"
+                  onClick={onOpenAuth}
+                  className="rounded-full bg-[#EE2A24] px-8 py-3 text-sm font-bold text-white transition-colors hover:bg-[#C81E19]"
+                >
+                  Join DealKarta Free
+                </button>
+              ) : !hideDashboard ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('dashboard')}
+                  className="rounded-full bg-[#EE2A24] px-8 py-3 text-sm font-bold text-white transition-colors hover:bg-[#C81E19]"
+                >
+                  Open Dashboard
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('projects')}
+                  className="rounded-full bg-[#EE2A24] px-8 py-3 text-sm font-bold text-white transition-colors hover:bg-[#C81E19]"
+                >
+                  Explore Projects
+                </button>
+              )}
             </div>
           </div>
         </section>

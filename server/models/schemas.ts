@@ -17,6 +17,8 @@ const UserSchema = new Schema(
     password_hash: { type: String, default: null },
     permissions: { type: [String], default: [] },
     status: { type: String, enum: ['ACTIVE', 'PENDING', 'SUSPENDED'], default: 'ACTIVE' },
+    email_verified: { type: Boolean, default: true },
+    email_verified_at: { type: Date, default: null },
     created_at: { type: Date, default: Date.now },
   },
   { ...baseOpts, collection: 'users' }
@@ -62,6 +64,7 @@ const PartnerProfileSchema = new Schema(
     rera_ref: { type: String, default: null },
     referral_code: { type: String, default: null, index: true },
     referred_by_partner_id: { type: String, default: null },
+    kyc_documents: { type: [Schema.Types.Mixed], default: [] },
     created_at: { type: Date, default: Date.now },
   },
   { ...baseOpts, collection: 'partner_profiles' }
@@ -109,6 +112,7 @@ const BuilderSchema = new Schema(
     contact_email: { type: String, required: true },
     city: { type: String, required: true },
     verification_status: { type: String, enum: ['PENDING', 'VERIFIED', 'REJECTED'], default: 'PENDING' },
+    verification_checklist: { type: Schema.Types.Mixed, default: null },
     created_at: { type: Date, default: Date.now },
   },
   { ...baseOpts, collection: 'builders' }
@@ -143,6 +147,9 @@ const ProjectSchema = new Schema(
     cover_image_url: { type: String, default: '' },
     summary: { type: String, default: '' },
     price_per_sqyd: { type: Schema.Types.Decimal128, default: null },
+    mrp_per_sqyd: { type: Schema.Types.Decimal128, default: null },
+    freelancer_rate_per_sqyd: { type: Schema.Types.Decimal128, default: null },
+    commission_release_pct: { type: Number, default: 25, min: 1, max: 100 },
     status: {
       type: String,
       enum: ['ACTIVE', 'PENDING_APPROVAL', 'REJECTED', 'DRAFT', 'PAUSED', 'ARCHIVED'],
@@ -152,6 +159,7 @@ const ProjectSchema = new Schema(
     approved_by: { type: String, default: null },
     approved_at: { type: Date, default: null },
     approval_note: { type: String, default: '' },
+    approval_checklist: { type: Schema.Types.Mixed, default: null },
     created_at: { type: Date, default: Date.now },
   },
   { ...baseOpts, collection: 'projects' }
@@ -172,6 +180,8 @@ const PlotUnitSchema = new Schema(
       enum: ['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD'],
       default: 'AVAILABLE',
     },
+    booked_by_partner_id: { type: String, default: null },
+    booking_id: { type: String, default: null },
     created_by: { type: String, default: null },
     created_at: { type: Date, default: Date.now },
     updated_at: { type: Date, default: Date.now },
@@ -197,6 +207,8 @@ const TowerUnitSchema = new Schema(
       enum: ['AVAILABLE', 'REQUESTED', 'BOOKED', 'SOLD'],
       default: 'AVAILABLE',
     },
+    booked_by_partner_id: { type: String, default: null },
+    booking_id: { type: String, default: null },
     created_by: { type: String, default: null },
     created_at: { type: Date, default: Date.now },
     updated_at: { type: Date, default: Date.now },
@@ -440,11 +452,54 @@ const BookingSchema = new Schema(
     booked_at: { type: Date, required: true },
     sale_value: { type: Schema.Types.Decimal128, required: true },
     currency: { type: String, default: 'INR' },
-    status: { type: String, enum: ['CONFIRMED', 'REGISTERED', 'CANCELLED'], default: 'CONFIRMED' },
+    status: { type: String, enum: ['CONFIRMED', 'REGISTERED', 'SOLD', 'CANCELLED'], default: 'CONFIRMED' },
+    inventory_kind: { type: String, enum: ['PLOT', 'UNIT', null], default: null },
+    inventory_id: { type: String, default: null },
+    booked_by_partner_id: { type: String, default: null },
+    payment_status: { type: String, enum: ['PENDING', 'PAID'], default: 'PENDING' },
+    paid_at: { type: Date, default: null },
+    commission_release_pct: { type: Number, default: 25 },
+    client_paid_amount: { type: Schema.Types.Decimal128, default: '0.00' },
+    commission_release_eligible: { type: Boolean, default: false },
+    commission_release_reached_at: { type: Date, default: null },
+    commission_release_popup_seen_at: { type: Date, default: null },
+    payment_history: { type: [Schema.Types.Mixed], default: [] },
   },
   { ...baseOpts, collection: 'bookings' }
 );
 BookingSchema.index({ lead_id: 1, status: 1 });
+
+// 22b. booking_consent_requests (customer must confirm consent via email before booking is created)
+const BookingConsentRequestSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    consent_request_id: { type: String, required: true, unique: true },
+    token_hash: { type: String, required: true, unique: true, index: true },
+    partner_id: { type: String, required: true, index: true },
+    partner_user_id: { type: String, required: true },
+    project_id: { type: String, required: true, index: true },
+    project_name: { type: String, required: true },
+    project_city: { type: String, default: '' },
+    inventory_kind: { type: String, enum: ['PLOT', 'UNIT'], required: true },
+    inventory_id: { type: String, required: true, index: true },
+    unit_ref: { type: String, required: true },
+    size_label: { type: String, required: true },
+    area_sqyd: { type: String, default: '0.00' },
+    customer_name: { type: String, required: true },
+    customer_mobile: { type: String, required: true },
+    customer_email: { type: String, required: true },
+    status: { type: String, enum: ['PENDING', 'CONFIRMED', 'DECLINED', 'EXPIRED'], default: 'PENDING' },
+    email_delivery_mode: { type: String, enum: ['smtp', 'preview'], default: 'preview' },
+    booking_id: { type: String, default: null },
+    booking_ref: { type: String, default: null },
+    created_at: { type: Date, default: Date.now },
+    expires_at: { type: Date, required: true },
+    confirmed_at: { type: Date, default: null },
+    declined_at: { type: Date, default: null },
+    last_sent_at: { type: Date, default: Date.now },
+  },
+  { ...baseOpts, collection: 'booking_consent_requests' }
+);
 
 // 23. booking_milestones
 const BookingMilestoneSchema = new Schema(
@@ -639,8 +694,69 @@ const PlatformSettingSchema = new Schema(
   { ...baseOpts, collection: 'platform_settings' }
 );
 
+// 34. registration_otps (short-lived pending signup verification challenges)
+const RegistrationOtpSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    otp_id: { type: String, required: true, unique: true },
+    email: { type: String, required: true, unique: true, index: true },
+    account_role: { type: String, enum: ['PARTNER', 'BUILDER'], required: true },
+    otp_hash: { type: String, required: true },
+    otp_salt: { type: String, required: true },
+    pending_payload: { type: Schema.Types.Mixed, required: true },
+    attempts: { type: Number, default: 0 },
+    expires_at: { type: Date, required: true },
+    last_sent_at: { type: Date, default: Date.now },
+    email_delivery_mode: { type: String, enum: ['smtp', 'preview'], default: 'preview' },
+    created_at: { type: Date, default: Date.now },
+  },
+  { ...baseOpts, collection: 'registration_otps' }
+);
+
+// 35. builder_managers (managers assigned by builders to assist partners & clients on bookings)
+const BuilderManagerSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    manager_id: { type: String, required: true, unique: true },
+    builder_id: { type: String, required: true, index: true },
+    project_ids: { type: [String], default: [] },
+    full_name: { type: String, required: true },
+    designation: { type: String, default: 'Sales & Closing Manager' },
+    mobile: { type: String, required: true },
+    email: { type: String, required: true },
+    is_active: { type: Boolean, default: true },
+    assigned_by_user_id: { type: String, required: true },
+    created_at: { type: Date, default: Date.now },
+    updated_at: { type: Date, default: Date.now },
+  },
+  { ...baseOpts, collection: 'builder_managers' }
+);
+
+// 36. project_change_requests (builder edits to ACTIVE approved projects awaiting admin approval)
+const ProjectChangeRequestSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    change_request_id: { type: String, required: true, unique: true },
+    project_id: { type: String, required: true, index: true },
+    builder_id: { type: String, required: true, index: true },
+    submitted_by: { type: String, required: true },
+    status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING', index: true },
+    previous: { type: Schema.Types.Mixed, required: true },
+    changes: { type: Schema.Types.Mixed, required: true },
+    review_note: { type: String, default: '' },
+    reviewed_by: { type: String, default: null },
+    reviewed_at: { type: Date, default: null },
+    submitted_at: { type: Date, default: Date.now },
+    updated_at: { type: Date, default: Date.now },
+  },
+  { ...baseOpts, collection: 'project_change_requests' }
+);
+
 export const Models = {
   PlatformSetting: makeModel('PlatformSetting', PlatformSettingSchema),
+  RegistrationOtp: makeModel('RegistrationOtp', RegistrationOtpSchema),
+  BuilderManager: makeModel('BuilderManager', BuilderManagerSchema),
+  ProjectChangeRequest: makeModel('ProjectChangeRequest', ProjectChangeRequestSchema),
   User: makeModel('User', UserSchema),
   Role: makeModel('Role', RoleSchema),
   UserRole: makeModel('UserRole', UserRoleSchema),
@@ -665,6 +781,7 @@ export const Models = {
   DuplicateCase: makeModel('DuplicateCase', DuplicateCaseSchema),
   SiteVisit: makeModel('SiteVisit', SiteVisitSchema),
   Booking: makeModel('Booking', BookingSchema),
+  BookingConsentRequest: makeModel('BookingConsentRequest', BookingConsentRequestSchema),
   BookingMilestone: makeModel('BookingMilestone', BookingMilestoneSchema),
   CommissionRecord: makeModel('CommissionRecord', CommissionRecordSchema),
   BuilderStatement: makeModel('BuilderStatement', BuilderStatementSchema),

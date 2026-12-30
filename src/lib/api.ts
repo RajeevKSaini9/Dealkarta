@@ -35,6 +35,18 @@ export async function apiFetch<T>(
   return data as T;
 }
 
+export async function fetchProtectedBlob(path: string): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  if (inMemoryToken) {
+    headers.Authorization = `Bearer ${inMemoryToken}`;
+  }
+  const res = await fetch(path, { headers });
+  if (!res.ok) {
+    throw new Error(`Unable to load document (${res.status}).`);
+  }
+  return res.blob();
+}
+
 export function formatINR(value: string | number | null | undefined): string {
   if (value === null || value === undefined || value === '') return '₹0.00';
   const num = Number(value);

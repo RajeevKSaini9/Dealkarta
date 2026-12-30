@@ -73,11 +73,18 @@ export function FinanceView({ user, onDataChanged }: FinanceViewProps) {
   async function handleCreatePayable(commissionId: string) {
     setError('');
     try {
-      await apiFetch('/api/finance/payables', {
-        method: 'POST',
-        body: JSON.stringify({ commission_id: commissionId, tds_pct: '5.00' }),
-      });
-      setNotice('Partner payable approved with 5.00% TDS withholding.');
+      const res = await apiFetch<{ tds_pct?: string; tds_info?: { reason?: string } }>(
+        '/api/finance/payables',
+        {
+          method: 'POST',
+          body: JSON.stringify({ commission_id: commissionId }),
+        }
+      );
+      setNotice(
+        `Partner payable approved with automatic ${res.tds_pct || '20.00'}% TDS withholding${
+          res.tds_info?.reason ? ` (${res.tds_info.reason})` : '.'
+        }`
+      );
       await loadFinance();
       onDataChanged();
     } catch (err) {

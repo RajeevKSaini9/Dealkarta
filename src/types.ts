@@ -105,6 +105,7 @@ export interface AuthStatus {
   admin_env_configured: boolean;
   admin_claimed: boolean;
   bootstrap_available: boolean;
+  smtp_configured?: boolean;
 }
 
 export type TierCode = 'SILVER' | 'GOLD' | 'PLATINUM';
@@ -205,6 +206,93 @@ export interface MandateVersion {
   locked_lead_count?: number;
 }
 
+export interface ApprovalChecklist {
+  agreement_signed: boolean;
+  brochure_uploaded: boolean;
+  payment_done: boolean;
+  checked_by?: string;
+  checked_at?: string;
+}
+
+export type KycDocType =
+  | 'PAN_CARD'
+  | 'AADHAAR_ID'
+  | 'RERA_CERT'
+  | 'BANK_CHEQUE'
+  | 'GST_CERT'
+  | 'OTHER';
+
+export interface PartnerKycDocument {
+  doc_id: string;
+  doc_type: KycDocType;
+  title: string;
+  filename: string;
+  url: string;
+  mime_type: string;
+  uploaded_by?: string;
+  uploaded_at: string;
+}
+
+export interface AdminPartnerDetail {
+  partner_id: string;
+  user_id: string;
+  display_name: string;
+  full_name: string;
+  email: string | null;
+  mobile: string | null;
+  partner_type: string;
+  kyc_status: 'PENDING' | 'VERIFIED' | 'REJECTED' | string;
+  pan_ref: string | null;
+  gst_ref: string | null;
+  rera_ref: string | null;
+  referral_code: string | null;
+  created_at: string;
+  leads_count: number;
+  bookings_count: number;
+  kyc_documents: PartnerKycDocument[];
+}
+
+export interface ProjectMediaItem {
+  media_id: string;
+  media_type: string;
+  title: string;
+  storage_key?: string;
+  asset_url?: string;
+  url?: string;
+  approval_status: string;
+  valid_until?: string;
+}
+
+export interface ProjectChangeRequestSummary {
+  change_request_id: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  changed_fields: string[];
+  changes: Record<string, unknown>;
+  previous: Record<string, unknown>;
+  submitted_at: string;
+}
+
+export interface ProjectChangeRequestItem {
+  change_request_id: string;
+  project_id: string;
+  project_name: string;
+  builder_id: string;
+  builder_name: string;
+  city: string;
+  category: string;
+  rera_ref: string;
+  submitted_by: string;
+  submitted_by_name: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  previous: Record<string, unknown>;
+  changes: Record<string, unknown>;
+  review_note?: string;
+  reviewed_by_name?: string | null;
+  reviewed_at?: string | null;
+  submitted_at: string;
+  updated_at?: string;
+}
+
 export interface ProjectCard {
   project_id: string;
   builder_id: string;
@@ -219,9 +307,14 @@ export interface ProjectCard {
   cover_image_url: string;
   summary: string;
   price_per_sqyd?: string | null;
+  mrp_per_sqyd?: string | null;
+  freelancer_rate_per_sqyd?: string | null;
+  commission_release_pct?: number;
   status: string;
   approval_note?: string;
+  approval_checklist?: ApprovalChecklist | null;
   rates_hidden?: boolean;
+  pending_change_request?: ProjectChangeRequestSummary | null;
   latest_inventory: InventorySnapshot | null;
   inventory_history_count: number;
   active_mandate: { mandate_id: string; route: 'DIRECT_BUILDER' | 'PLATFORM_MEDIATED'; status: string } | null;
@@ -245,6 +338,9 @@ export interface PlotUnit {
   plot_no: string;
   size_sqyd: number;
   status: PlotStatus;
+  booked_by_me?: boolean;
+  can_book?: boolean;
+  booking_payment_status?: 'PENDING' | 'PAID' | null;
   updated_at: string;
 }
 
@@ -254,8 +350,16 @@ export interface PlotProjectSummary {
   builder_name: string;
   city: string;
   status: string;
+  is_live?: boolean;
   price_per_sqyd: string | null;
+  mrp_per_sqyd?: string | null;
+  freelancer_rate_per_sqyd?: string | null;
+  commission_release_pct?: number;
   can_manage: boolean;
+  commission_rate_type?: 'PERCENTAGE' | 'FIXED' | 'PER_SQYD' | 'PER_UNIT' | null;
+  commission_rate_value?: string | null;
+  commission_basis?: string | null;
+  tds_pct?: string | null;
 }
 
 export interface PlotsResponse {
@@ -273,6 +377,9 @@ export interface TowerUnit {
   selling_price: string | null;
   area_sqft: string;
   status: PlotStatus;
+  booked_by_me?: boolean;
+  can_book?: boolean;
+  booking_payment_status?: 'PENDING' | 'PAID' | null;
   updated_at: string;
 }
 
@@ -284,13 +391,197 @@ export interface TowerProjectSummary {
   category: string;
   build_type: string;
   status: string;
+  is_live?: boolean;
+  commission_release_pct?: number;
   can_manage: boolean;
+  commission_rate_type?: 'PERCENTAGE' | 'FIXED' | 'PER_SQYD' | 'PER_UNIT' | null;
+  commission_rate_value?: string | null;
+  commission_basis?: string | null;
+  tds_pct?: string | null;
 }
 
 export interface TowerUnitsResponse {
   rates_hidden: boolean;
   projects: TowerProjectSummary[];
   units: TowerUnit[];
+}
+
+export interface PartnerBookingItem {
+  booking_id: string;
+  booking_ref: string;
+  lead_id: string;
+  lead_ref: string;
+  project_id: string;
+  project_name: string;
+  project_city: string;
+  customer_name: string;
+  unit_ref: string;
+  area_sqyd: string;
+  inventory_kind: 'PLOT' | 'UNIT' | null;
+  inventory_id: string | null;
+  booked_at: string;
+  sale_value: string;
+  currency: string;
+  status: string;
+  inventory_status: PlotStatus;
+  payment_status: 'PENDING' | 'PAID';
+  paid_at: string | null;
+  commission_release_pct: number;
+  client_paid_amount: string;
+  client_paid_pct: number;
+  commission_release_eligible: boolean;
+  commission_release_reached_at: string | null;
+  locked_mandate_version_no: number | null;
+  rate_type: 'PERCENTAGE' | 'FIXED' | 'PER_SQYD' | 'PER_UNIT';
+  rate_value: string;
+  calculation_basis: string;
+  applied_tier_code: TierCode | string | null;
+  applied_tier_name: string | null;
+  applied_partner_share_pct: string;
+  gross_commission: string;
+  partner_amount: string;
+  platform_amount: string;
+  tds_pct: string;
+  tds_withheld: string;
+  net_partner_payable: string;
+  commission_finalized: boolean;
+  assigned_managers?: AssignedManagerSummary[];
+  payment_history?: BookingPaymentEntry[];
+}
+
+export interface AssignedManagerSummary {
+  manager_id: string;
+  builder_id: string;
+  full_name: string;
+  designation: string;
+  mobile: string;
+  email: string;
+}
+
+export interface BuilderManagerRecord extends AssignedManagerSummary {
+  builder_name?: string;
+  project_ids: string[];
+  project_names: string[];
+  is_active: boolean;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface PartnerTdsInfo {
+  tds_pct: string;
+  pan_attached: boolean;
+  kyc_approved: boolean;
+  pan_verified_for_5pct: boolean;
+  reason: string;
+}
+
+export interface PartnerIncomeSummary {
+  booked_count: number;
+  sold_count: number;
+  total_sale_value: string;
+  projected_pending_partner: string;
+  projected_pending_net: string;
+  sold_confirmed_partner: string;
+  sold_confirmed_net: string;
+  total_partner_income: string;
+  total_net_income: string;
+}
+
+export interface BookingConsentRequestItem {
+  consent_request_id: string;
+  project_id: string;
+  project_name: string;
+  project_city: string;
+  inventory_kind: 'PLOT' | 'UNIT';
+  inventory_id: string;
+  unit_ref: string;
+  size_label: string;
+  customer_name: string;
+  customer_email: string;
+  status: 'PENDING' | 'CONFIRMED' | 'DECLINED' | 'EXPIRED';
+  email_delivery_mode: 'smtp' | 'preview';
+  booking_ref: string | null;
+  created_at: string;
+  expires_at: string;
+  confirmed_at: string | null;
+  declined_at: string | null;
+  last_sent_at: string;
+}
+
+export interface BookingPaymentEntry {
+  payment_id: string;
+  amount: string;
+  mode: 'ADD' | 'SET';
+  total_after: string;
+  paid_pct_after: number;
+  note: string;
+  transaction_id?: string | null;
+  proof_url?: string | null;
+  proof_filename?: string | null;
+  proof_mime_type?: string | null;
+  recorded_at: string;
+  recorded_by_name?: string;
+  recorded_by_role?: string;
+}
+
+export interface CommissionReleaseAlert {
+  booking_id: string;
+  booking_ref: string;
+  project_name: string;
+  project_city: string;
+  unit_ref: string;
+  customer_name: string;
+  client_paid_amount: string;
+  sale_value: string;
+  client_paid_pct: number;
+  commission_release_pct: number;
+  partner_amount: string;
+  net_partner_payable: string;
+  applied_tier_name: string | null;
+  applied_partner_share_pct: string;
+  reached_at: string;
+}
+
+export interface PublicBookingConsent {
+  project_name: string;
+  project_city: string;
+  unit_ref: string;
+  size_label: string;
+  customer_name: string;
+  status: 'PENDING' | 'CONFIRMED' | 'DECLINED' | 'EXPIRED';
+  expires_at: string;
+  confirmed_at: string | null;
+  declined_at: string | null;
+  booking_ref: string | null;
+  inventory_available: boolean;
+}
+
+export interface PartnerMeResponse {
+  user: {
+    user_id: string;
+    full_name: string;
+    email: string;
+    mobile: string | null;
+    status: string;
+  };
+  partner: {
+    partner_id: string;
+    display_name: string;
+    partner_type: 'FREELANCER' | 'CONSULTANT' | 'DEALER';
+    kyc_status: 'PENDING' | 'VERIFIED' | 'REJECTED' | string;
+    kyc_submitted_at?: string | null;
+    pan_ref: string | null;
+    gst_ref: string | null;
+    rera_ref: string | null;
+    referral_code: string;
+    created_at: string;
+    kyc_documents: PartnerKycDocument[];
+  };
+  tier: MyTierStatus & { enabled: boolean };
+  tds_info?: PartnerTdsInfo;
+  income_summary: PartnerIncomeSummary;
+  bookings: PartnerBookingItem[];
+  consent_requests?: BookingConsentRequestItem[];
 }
 
 export interface InventoryStats {
@@ -326,6 +617,8 @@ export interface AdminBuilderProjectItem {
   rera_ref: string;
   status: string;
   price_per_sqyd: string | null;
+  mrp_per_sqyd?: string | null;
+  freelancer_rate_per_sqyd?: string | null;
   stats: InventoryStats;
 }
 
@@ -350,6 +643,7 @@ export interface AdminBuilderDetailResponse {
   builder: AdminBuilderListItem;
   projects: AdminBuilderProjectItem[];
   items: AdminBuilderInventoryRow[];
+  managers?: BuilderManagerRecord[];
 }
 
 export interface ProjectDetailResponse {
@@ -373,14 +667,7 @@ export interface ProjectDetailResponse {
     valid_until: string;
     status: string;
   }>;
-  media: Array<{
-    media_id: string;
-    media_type: string;
-    title: string;
-    storage_key: string;
-    approval_status: string;
-    valid_until: string;
-  }>;
+  media: ProjectMediaItem[];
   mandates: Array<{
     mandate_id: string;
     route: string;
@@ -508,6 +795,17 @@ export interface BookingItem {
   sale_value: string;
   currency: string;
   status: string;
+  payment_status?: 'PENDING' | 'PAID';
+  paid_at?: string | null;
+  inventory_kind?: 'PLOT' | 'UNIT' | null;
+  inventory_id?: string | null;
+  commission_release_pct?: number;
+  assigned_managers?: AssignedManagerSummary[];
+  client_paid_amount?: string;
+  client_paid_pct?: number;
+  commission_release_eligible?: boolean;
+  commission_release_reached_at?: string | null;
+  payment_history?: BookingPaymentEntry[];
   locked_mandate_version_id: string | null;
   locked_mandate_version_no: number | null;
   snapshot_rate_type: string | null;

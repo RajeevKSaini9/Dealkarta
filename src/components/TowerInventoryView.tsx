@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Building2, FileSpreadsheet, Lock, Plus, Trash2 } from 'lucide-react';
+import { BookInventoryModal, type BookableInventoryTarget } from './BookInventoryModal';
 import { apiFetch, formatINR, hasUserPerm, humanize } from '../lib/api';
 import type {
   AuthUser,
@@ -11,6 +12,7 @@ import type {
 
 interface TowerInventoryViewProps {
   user: AuthUser | null;
+  builderScope?: boolean;
   fixedProjectId?: string;
   onOpenAuth: () => void;
   onDataChanged: () => void;
@@ -103,6 +105,7 @@ function parseCsvRows(
 
 export function TowerInventoryView({
   user,
+  builderScope = false,
   fixedProjectId,
   onOpenAuth,
   onDataChanged,
@@ -114,10 +117,12 @@ export function TowerInventoryView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [bookingTarget, setBookingTarget] = useState<BookableInventoryTarget | null>(null);
 
   const [selectedProjectId, setSelectedProjectId] = useState(fixedProjectId || '');
   const [filterProjectId, setFilterProjectId] = useState(fixedProjectId || 'ALL');
   const [filterTower, setFilterTower] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'AVAILABLE' | 'BOOKED' | 'SOLD'>('ALL');
 
   const [phase, setPhase] = useState('Phase 1');
   const [tower, setTower] = useState('Tower 1');
@@ -134,7 +139,10 @@ export function TowerInventoryView({
     setLoading(true);
     setError('');
     try {
-      const qs = fixedProjectId ? `?project_id=${encodeURIComponent(fixedProjectId)}` : '';
+      const params = new URLSearchParams();
+      if (fixedProjectId) params.set('project_id', fixedProjectId);
+      if (builderScope) params.set('scope', 'builder');
+      const qs = params.toString() ? `?${params.toString()}` : '';
       const res = await apiFetch<TowerUnitsResponse>(`/api/tower-units${qs}`);
       setProjects(res.projects);
       setUnits(res.units);
@@ -161,7 +169,7 @@ export function TowerInventoryView({
 
   useEffect(() => {
     loadUnits();
-  }, [user?.user_id, fixedProjectId]);
+  }, [user?.user_id, fixedProjectId, builderScope]);
 
   const manageableProjects = projects.filter((p) => p.can_manage);
   const showUploadBar = userCanUpload && manageableProjects.length > 0;
@@ -259,14 +267,17 @@ export function TowerInventoryView({
         method: 'PATCH',
         body: JSON.stringify({ status: nextStatus }),
       });
-      setUnits((prev) =>
-        prev.map((u) => (u.unit_id === unit.unit_id ? { ...u, status: nextStatus } : u))
-      );
-      setNotice(
-        nextStatus === 'AVAILABLE'
-          ? `Unit ${unit.unit_no} moved back to Available units.`
-          : `Unit ${unit.unit_no} marked ${humanize(nextStatus)} and moved to Booked & sold units.`
-      );
+      if (!builderScope && (nextStatus === 'BOOKED' || nextStatus === 'SOLD')) {
+        setUnits((prev) => prev.filter((u) => u.unit_id !== unit.unit_id));
+        setNotice(
+          `Unit ${unit.unit_no} marked ${humanize(nextStatus)} and moved out of Projects to the Backend & Partner Portal.`
+        );
+      } else {
+        setUnits((prev) =>
+          prev.map((u) => (u.unit_id === unit.unit_id ? { ...u, status: nextStatus } : u))
+        );
+        setNotice(`Unit ${unit.unit_no} updated to ${humanize(nextStatus)}.`);
+      }
       onDataChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update unit status.');
@@ -296,23 +307,30 @@ export function TowerInventoryView({
       ? projects
       : projects.filter((p) => p.project_id === filterProjectId);
   const visibleProjectIds = new Set(visibleProjects.map((p) => p.project_id));
-  const scopedByProject = units.filter((u) => visibleProjectIds.has(u.project_id));
+  const scopedByProject = units.filter((u) => {
+    if (!visibleProjectIds.has(u.project_id)) return false;
+    if (!builderScope && (u.status === 'BOOKED' || u.status === 'SOLD')) return false;
+    return true;
+  });
   const towerOptions = Array.from(new Set(scopedByProject.map((u) => u.tower))).sort((a, b) =>
     a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
   );
-  const filteredUnits =
+  const towerFiltered =
     filterTower === 'ALL'
       ? scopedByProject
       : scopedByProject.filter((u) => u.tower === filterTower);
 
-  const availableCount = filteredUnits.filter((u) => u.status === 'AVAILABLE').length;
-  const bookedOrSoldCount = filteredUnits.filter((u) => u.status !== 'AVAILABLE').length;
+  const availableCount = towerFiltered.filter((u) => u.status === 'AVAILABLE').length;
+  const requestedCount = towerFiltered.filter((u) => u.status === 'REQUESTED').length;
+  const bookedCount = towerFiltered.filter((u) => u.status === 'BOOKED').length;
+  const soldCount = towerFiltered.filter((u) => u.status === 'SOLD').length;
 
-  function renderProjectSection(
-    project: TowerProjectSummary,
-    groupUnits: TowerUnit[],
-    isBookedSection: boolean
-  ) {
+  const filteredUnits =
+    builderScope && statusFilter !== 'ALL'
+      ? towerFiltered.filter((u) => u.status === statusFilter)
+      : towerFiltered;
+
+  function renderProjectSection(project: TowerProjectSummary, groupUnits: TowerUnit[]) {
     const statusLabel =
       project.status === 'ACTIVE'
         ? 'Selling'
@@ -328,7 +346,7 @@ export function TowerInventoryView({
 
     return (
       <div
-        key={`${isBookedSection ? 'booked' : 'avail'}-${project.project_id}`}
+        key={`avail-${project.project_id}`}
         className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6"
       >
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -347,8 +365,8 @@ export function TowerInventoryView({
 
         {groupUnits.length === 0 ? (
           <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-xs text-slate-500">
-            {isBookedSection
-              ? 'No requested, booked, or sold units yet.'
+            {builderScope && statusFilter !== 'ALL'
+              ? `No ${statusFilter.toLowerCase()} units in this project.`
               : 'No available units listed yet. Use "+ Add unit" or "Upload CSV" above.'}
           </p>
         ) : (
@@ -390,8 +408,9 @@ export function TowerInventoryView({
                         type="button"
                         disabled={updatingUnitId === unit.unit_id}
                         onClick={() => handleDeleteUnit(unit)}
+                        title={`Remove unit ${unit.unit_no}`}
                         aria-label={`Delete unit ${unit.unit_no}`}
-                        className="rounded-md p-1 text-slate-500 transition-colors hover:bg-white hover:text-red-600 disabled:opacity-40"
+                        className="rounded-md p-1 text-slate-600 transition-colors hover:bg-red-50 hover:text-red-700 disabled:opacity-40"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -432,9 +451,39 @@ export function TowerInventoryView({
                           </option>
                         ))}
                       </select>
+                    ) : unit.can_book ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const saleValue = unit.selling_price ? Number(unit.selling_price) : null;
+                          setBookingTarget({
+                            inventory_kind: 'UNIT',
+                            inventory_id: unit.unit_id,
+                            project_id: project.project_id,
+                            project_name: project.project_name,
+                            project_city: project.city,
+                            label: `Unit ${unit.unit_no}`,
+                            sublabel: `${unit.phase} · ${unit.tower}${unit.area_sqft ? ` · ${unit.area_sqft}` : ''}`,
+                            sale_value: saleValue,
+                            commission_rate_type: project.commission_rate_type || null,
+                            commission_rate_value: project.commission_rate_value || null,
+                            tds_pct: project.tds_pct || '20.00',
+                          });
+                        }}
+                        className="w-full rounded-lg bg-[#EE2A24] px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-[#C81E19]"
+                      >
+                        Book Now
+                      </button>
                     ) : (
-                      <div className="rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800">
-                        {humanize(unit.status)}
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800">
+                        <span>{humanize(unit.status)}</span>
+                        {unit.booked_by_me && (
+                          <span className="rounded-full bg-[#E6F4F1] px-2 py-0.5 text-[10px] font-bold text-[#0F766E]">
+                            {unit.booking_payment_status === 'PAID' || unit.status === 'SOLD'
+                              ? 'Your Sale'
+                              : 'Booked by you'}
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -455,7 +504,9 @@ export function TowerInventoryView({
             High-Rise &amp; Low-Rise Unit Inventory
           </h2>
           <p className="mt-0.5 text-xs text-slate-600">
-            Add units by project, phase, tower (Tower 1 / 2 / 3), unit number, and selling price. Units move to Booked &amp; sold as soon as requested.
+            {builderScope
+              ? 'Your own tower inventory — Available, Booked through DealKarta, and Sold through DealKarta.'
+              : "Add units by project, phase, tower (Tower 1 / 2 / 3), unit number, and selling price. Booked and sold units are hidden from Projects and shown only in Backend & the booking partner's portal."}
           </p>
         </div>
         {showUploadBar && (
@@ -635,9 +686,36 @@ export function TowerInventoryView({
                 ))}
               </select>
             )}
+            {builderScope && (
+              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
+                {(
+                  [
+                    { key: 'ALL', label: `All (${towerFiltered.length})` },
+                    { key: 'AVAILABLE', label: `Available (${availableCount})` },
+                    { key: 'BOOKED', label: `Booked (${bookedCount})` },
+                    { key: 'SOLD', label: `Sold (${soldCount})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setStatusFilter(tab.key)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      statusFilter === tab.key
+                        ? 'bg-white text-[#0F172A] shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <p className="text-xs text-slate-500 tabular-nums">
-            {availableCount} available · {bookedOrSoldCount} booked &amp; sold
+            {availableCount} available
+            {requestedCount > 0 ? ` · ${requestedCount} awaiting consent` : ''}
+            {builderScope ? ` · ${bookedCount} booked · ${soldCount} sold` : ''}
           </p>
         </div>
       )}
@@ -667,27 +745,25 @@ export function TowerInventoryView({
       ) : (
         <div className="space-y-5">
           {visibleProjects.map((project) => {
-            const avail = filteredUnits.filter(
-              (u) => u.project_id === project.project_id && u.status === 'AVAILABLE'
-            );
-            return renderProjectSection(project, avail, false);
+            const avail = filteredUnits.filter((u) => u.project_id === project.project_id);
+            return renderProjectSection(project, avail);
           })}
-
-          {bookedOrSoldCount > 0 && (
-            <div className="space-y-3 pt-2">
-              <h3 className="font-display text-sm font-bold text-slate-700">
-                Booked &amp; sold units ({bookedOrSoldCount})
-              </h3>
-              {visibleProjects.map((project) => {
-                const nonAvail = filteredUnits.filter(
-                  (u) => u.project_id === project.project_id && u.status !== 'AVAILABLE'
-                );
-                if (nonAvail.length === 0) return null;
-                return renderProjectSection(project, nonAvail, true);
-              })}
-            </div>
-          )}
         </div>
+      )}
+      {bookingTarget && (
+        <BookInventoryModal
+          target={bookingTarget}
+          onClose={() => setBookingTarget(null)}
+          onBooked={(result) => {
+            setNotice(
+              result.email_delivered
+                ? `Consent form emailed to ${result.customer_email} for ${result.unit_ref}. It will show as Booked once the customer confirms.`
+                : `Consent form created for ${result.customer_email} (${result.unit_ref}). It will show as Booked once the customer confirms.`
+            );
+            loadUnits();
+            onDataChanged();
+          }}
+        />
       )}
     </section>
   );

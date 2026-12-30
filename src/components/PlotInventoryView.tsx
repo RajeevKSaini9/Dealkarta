@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { FileSpreadsheet, Lock, Plus, Trash2 } from 'lucide-react';
+import { BookInventoryModal, type BookableInventoryTarget } from './BookInventoryModal';
 import { apiFetch, formatINR, hasUserPerm, humanize } from '../lib/api';
 import type { AuthUser, PlotProjectSummary, PlotStatus, PlotUnit, PlotsResponse } from '../types';
 
 interface PlotInventoryViewProps {
   user: AuthUser | null;
+  builderScope?: boolean;
   fixedProjectId?: string;
   onOpenAuth: () => void;
   onDataChanged: () => void;
@@ -50,6 +52,7 @@ function parseCsvRows(raw: string): Array<{ plot_no: string; size_sqyd: number; 
 
 export function PlotInventoryView({
   user,
+  builderScope = false,
   fixedProjectId,
   onOpenAuth,
   onDataChanged,
@@ -61,9 +64,11 @@ export function PlotInventoryView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [bookingTarget, setBookingTarget] = useState<BookableInventoryTarget | null>(null);
 
   const [selectedProjectId, setSelectedProjectId] = useState(fixedProjectId || '');
   const [filterProjectId, setFilterProjectId] = useState(fixedProjectId || 'ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'AVAILABLE' | 'BOOKED' | 'SOLD'>('ALL');
   const [plotNo, setPlotNo] = useState('');
   const [sizeSqyd, setSizeSqyd] = useState('100');
   const [busy, setBusy] = useState(false);
@@ -76,7 +81,10 @@ export function PlotInventoryView({
     setLoading(true);
     setError('');
     try {
-      const qs = fixedProjectId ? `?project_id=${encodeURIComponent(fixedProjectId)}` : '';
+      const params = new URLSearchParams();
+      if (fixedProjectId) params.set('project_id', fixedProjectId);
+      if (builderScope) params.set('scope', 'builder');
+      const qs = params.toString() ? `?${params.toString()}` : '';
       const res = await apiFetch<PlotsResponse>(`/api/plots${qs}`);
       setProjects(res.projects);
       setPlots(res.plots);
@@ -103,7 +111,7 @@ export function PlotInventoryView({
 
   useEffect(() => {
     loadPlots();
-  }, [user?.user_id, fixedProjectId]);
+  }, [user?.user_id, fixedProjectId, builderScope]);
 
   const manageableProjects = projects.filter((p) => p.can_manage);
   const showUploadBar = userCanUpload && manageableProjects.length > 0;
@@ -192,14 +200,17 @@ export function PlotInventoryView({
         method: 'PATCH',
         body: JSON.stringify({ status: nextStatus }),
       });
-      setPlots((prev) =>
-        prev.map((p) => (p.plot_id === plot.plot_id ? { ...p, status: nextStatus } : p))
-      );
-      setNotice(
-        nextStatus === 'AVAILABLE'
-          ? `Plot ${plot.plot_no} moved back to Available plots.`
-          : `Plot ${plot.plot_no} marked ${humanize(nextStatus)} and moved to Booked & sold plots.`
-      );
+      if (!builderScope && (nextStatus === 'BOOKED' || nextStatus === 'SOLD')) {
+        setPlots((prev) => prev.filter((p) => p.plot_id !== plot.plot_id));
+        setNotice(
+          `Plot ${plot.plot_no} marked ${humanize(nextStatus)} and moved out of Projects to the Backend & Partner Portal.`
+        );
+      } else {
+        setPlots((prev) =>
+          prev.map((p) => (p.plot_id === plot.plot_id ? { ...p, status: nextStatus } : p))
+        );
+        setNotice(`Plot ${plot.plot_no} updated to ${humanize(nextStatus)}.`);
+      }
       onDataChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update plot status.');
@@ -230,11 +241,22 @@ export function PlotInventoryView({
       : projects.filter((p) => p.project_id === filterProjectId);
 
   const visibleProjectIds = new Set(visibleProjects.map((p) => p.project_id));
-  const filteredPlots = plots.filter((p) => visibleProjectIds.has(p.project_id));
-  const availablePlotsCount = filteredPlots.filter((p) => p.status === 'AVAILABLE').length;
-  const bookedOrSoldPlotsCount = filteredPlots.filter((p) => p.status !== 'AVAILABLE').length;
+  const scopedPlots = plots.filter((p) => {
+    if (!visibleProjectIds.has(p.project_id)) return false;
+    if (!builderScope && (p.status === 'BOOKED' || p.status === 'SOLD')) return false;
+    return true;
+  });
+  const availablePlotsCount = scopedPlots.filter((p) => p.status === 'AVAILABLE').length;
+  const requestedPlotsCount = scopedPlots.filter((p) => p.status === 'REQUESTED').length;
+  const bookedPlotsCount = scopedPlots.filter((p) => p.status === 'BOOKED').length;
+  const soldPlotsCount = scopedPlots.filter((p) => p.status === 'SOLD').length;
 
-  function renderProjectSection(project: PlotProjectSummary, groupPlots: PlotUnit[], isBookedSection: boolean) {
+  const filteredPlots =
+    builderScope && statusFilter !== 'ALL'
+      ? scopedPlots.filter((p) => p.status === statusFilter)
+      : scopedPlots;
+
+  function renderProjectSection(project: PlotProjectSummary, groupPlots: PlotUnit[]) {
     const statusLabel =
       project.status === 'ACTIVE'
         ? 'Selling'
@@ -248,22 +270,27 @@ export function PlotInventoryView({
         ? 'bg-amber-100 text-amber-800'
         : 'bg-red-100 text-red-700';
 
+    const mrpVal = project.mrp_per_sqyd || project.price_per_sqyd;
+    const freelancerVal = project.freelancer_rate_per_sqyd;
+
     return (
       <div
-        key={`${isBookedSection ? 'booked' : 'avail'}-${project.project_id}`}
+        key={`avail-${project.project_id}`}
         className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6"
       >
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-            <h3 className="text-base font-bold text-[#0F172A]">
-              {project.project_name}
-              {!ratesHidden && project.price_per_sqyd ? (
-                <span className="font-bold text-[#0F172A]">
-                  {' '}
-                  · {formatINR(project.price_per_sqyd).replace(/\.00$/, '')} / sq yd
-                </span>
-              ) : null}
-            </h3>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h3 className="text-base font-bold text-[#0F172A]">{project.project_name}</h3>
+            {!ratesHidden && mrpVal ? (
+              <span className="text-xs font-bold text-[#0F172A]">
+                MRP: {formatINR(mrpVal).replace(/\.00$/, '')} / sq yd
+              </span>
+            ) : null}
+            {!ratesHidden && freelancerVal ? (
+              <span className="rounded-full bg-red-50 px-2.5 py-0.5 text-[11px] font-bold text-[#EE2A24]">
+                Freelancer Rate: {formatINR(freelancerVal).replace(/\.00$/, '')} / sq yd
+              </span>
+            ) : null}
             {ratesHidden && (
               <button
                 type="button"
@@ -282,8 +309,8 @@ export function PlotInventoryView({
 
         {groupPlots.length === 0 ? (
           <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-xs text-slate-500">
-            {isBookedSection
-              ? 'No requested, booked, or sold plots yet.'
+            {builderScope && statusFilter !== 'ALL'
+              ? `No ${statusFilter.toLowerCase()} plots in this project.`
               : 'No available plots listed yet. Use "+ Add plot" or "Upload CSV" above.'}
           </p>
         ) : (
@@ -325,8 +352,9 @@ export function PlotInventoryView({
                         type="button"
                         disabled={updatingPlotId === plot.plot_id}
                         onClick={() => handleDeletePlot(plot)}
+                        title={`Remove plot ${plot.plot_no}`}
                         aria-label={`Delete plot ${plot.plot_no}`}
-                        className="rounded-md p-1 text-slate-500 transition-colors hover:bg-white hover:text-red-600 disabled:opacity-40"
+                        className="rounded-md p-1 text-slate-600 transition-colors hover:bg-red-50 hover:text-red-700 disabled:opacity-40"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -347,9 +375,41 @@ export function PlotInventoryView({
                           </option>
                         ))}
                       </select>
+                    ) : plot.can_book ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const rate = project.price_per_sqyd ? Number(project.price_per_sqyd) : 0;
+                          const saleValue = rate > 0 ? rate * Number(plot.size_sqyd) : null;
+                          setBookingTarget({
+                            inventory_kind: 'PLOT',
+                            inventory_id: plot.plot_id,
+                            project_id: project.project_id,
+                            project_name: project.project_name,
+                            project_city: project.city,
+                            label: `Plot ${plot.plot_no}`,
+                            sublabel: `${plot.size_sqyd} sq yd${rate > 0 ? ` · ${formatINR(rate).replace(/\.00$/, '')}/sq yd` : ''}`,
+                            sale_value: saleValue,
+                            area_sqyd: Number(plot.size_sqyd),
+                            commission_rate_type: project.commission_rate_type || null,
+                            commission_rate_value: project.commission_rate_value || null,
+                            tds_pct: project.tds_pct || '20.00',
+                          });
+                        }}
+                        className="w-full rounded-lg bg-[#EE2A24] px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-[#C81E19]"
+                      >
+                        Book Now
+                      </button>
                     ) : (
-                      <div className="rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800">
-                        {humanize(plot.status)}
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800">
+                        <span>{humanize(plot.status)}</span>
+                        {plot.booked_by_me && (
+                          <span className="rounded-full bg-[#E6F4F1] px-2 py-0.5 text-[10px] font-bold text-[#0F766E]">
+                            {plot.booking_payment_status === 'PAID' || plot.status === 'SOLD'
+                              ? 'Your Sale'
+                              : 'Booked by you'}
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -370,7 +430,9 @@ export function PlotInventoryView({
             Plot Inventory
           </h2>
           <p className="mt-0.5 text-xs text-slate-600">
-            Available plots only. A plot moves to Booked &amp; sold plots as soon as it is requested.
+            {builderScope
+              ? 'Your own plotted inventory — Available, Booked through DealKarta, and Sold through DealKarta.'
+              : "Available plots only. Booked and sold plots are hidden from Projects and shown only in Backend & the booking partner's portal."}
           </p>
         </div>
         {showUploadBar && (
@@ -471,23 +533,54 @@ export function PlotInventoryView({
         </form>
       )}
 
-      {/* Filter dropdown */}
-      {!fixedProjectId && projects.length > 0 && (
+      {/* Filter dropdown & builder status tabs */}
+      {projects.length > 0 && (!fixedProjectId || builderScope) && (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <select
-            value={filterProjectId}
-            onChange={(e) => setFilterProjectId(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-slate-900"
-          >
-            <option value="ALL">All projects</option>
-            {projects.map((p) => (
-              <option key={p.project_id} value={p.project_id}>
-                {p.project_name}
-              </option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            {!fixedProjectId && (
+              <select
+                value={filterProjectId}
+                onChange={(e) => setFilterProjectId(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-slate-900"
+              >
+                <option value="ALL">All projects</option>
+                {projects.map((p) => (
+                  <option key={p.project_id} value={p.project_id}>
+                    {p.project_name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {builderScope && (
+              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
+                {(
+                  [
+                    { key: 'ALL', label: `All (${scopedPlots.length})` },
+                    { key: 'AVAILABLE', label: `Available (${availablePlotsCount})` },
+                    { key: 'BOOKED', label: `Booked (${bookedPlotsCount})` },
+                    { key: 'SOLD', label: `Sold (${soldPlotsCount})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setStatusFilter(tab.key)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      statusFilter === tab.key
+                        ? 'bg-white text-[#0F172A] shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <p className="text-xs text-slate-500 tabular-nums">
-            {availablePlotsCount} available · {bookedOrSoldPlotsCount} booked &amp; sold
+            {availablePlotsCount} available
+            {requestedPlotsCount > 0 ? ` · ${requestedPlotsCount} awaiting consent` : ''}
+            {builderScope ? ` · ${bookedPlotsCount} booked · ${soldPlotsCount} sold` : ''}
           </p>
         </div>
       )}
@@ -514,30 +607,27 @@ export function PlotInventoryView({
         </div>
       ) : (
         <div className="space-y-5">
-          {/* Available plots section */}
+          {/* Available & consent-pending plots only (booked/sold live in Backend & Partner Portal) */}
           {visibleProjects.map((project) => {
-            const avail = filteredPlots.filter(
-              (pl) => pl.project_id === project.project_id && pl.status === 'AVAILABLE'
-            );
-            return renderProjectSection(project, avail, false);
+            const avail = filteredPlots.filter((pl) => pl.project_id === project.project_id);
+            return renderProjectSection(project, avail);
           })}
-
-          {/* Booked & sold plots section */}
-          {bookedOrSoldPlotsCount > 0 && (
-            <div className="space-y-3 pt-2">
-              <h3 className="font-display text-sm font-bold text-slate-700">
-                Booked &amp; sold plots ({bookedOrSoldPlotsCount})
-              </h3>
-              {visibleProjects.map((project) => {
-                const nonAvail = filteredPlots.filter(
-                  (pl) => pl.project_id === project.project_id && pl.status !== 'AVAILABLE'
-                );
-                if (nonAvail.length === 0) return null;
-                return renderProjectSection(project, nonAvail, true);
-              })}
-            </div>
-          )}
         </div>
+      )}
+      {bookingTarget && (
+        <BookInventoryModal
+          target={bookingTarget}
+          onClose={() => setBookingTarget(null)}
+          onBooked={(result) => {
+            setNotice(
+              result.email_delivered
+                ? `Consent form emailed to ${result.customer_email} for ${result.unit_ref}. It will show as Booked once the customer confirms.`
+                : `Consent form created for ${result.customer_email} (${result.unit_ref}). It will show as Booked once the customer confirms.`
+            );
+            loadPlots();
+            onDataChanged();
+          }}
+        />
       )}
     </section>
   );

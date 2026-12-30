@@ -1,18 +1,22 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Award, Eye, EyeOff, FileText, Gift, KeyRound, Shield } from 'lucide-react';
-import { apiFetch, formatDate, hasUserPerm, humanize, isMasterUser } from '../lib/api';
+import { apiFetch, formatDate, formatINR, hasUserPerm, humanize, isMasterUser } from '../lib/api';
 import {
   PERMISSION_LIST,
   type AdminAccount,
+  type ApprovalChecklist,
   type AuthUser,
   type PermissionKey,
   type PolicyEntry,
+  type ProjectChangeRequestItem,
+  type ProjectMediaItem,
   type ReferralProgram,
   type TierConfig,
   type TierProgram,
   type TierRewardType,
 } from '../types';
 import { AdminBuildersView } from './AdminBuildersView';
+import { PartnerKycModal } from './PartnerKycModal';
 import { PolicyDocumentBody } from './PolicyModal';
 
 interface AdminViewProps {
@@ -23,23 +27,98 @@ interface AdminViewProps {
 interface PendingProjectRow {
   project_id: string;
   project_name: string;
+  builder_id?: string;
   builder_name: string;
+  builder_verification?: string;
   city: string;
+  address?: string;
+  summary?: string;
+  cover_image_url?: string;
   category: string;
   rera_ref: string;
   status: string;
   approval_note?: string;
+  approval_checklist?: ApprovalChecklist | null;
+  photos?: ProjectMediaItem[];
+  brochures?: ProjectMediaItem[];
   created_at: string;
 }
 
+interface ChecklistFlags {
+  agreement_signed: boolean;
+  brochure_uploaded: boolean;
+  payment_done: boolean;
+}
+
+const EMPTY_CHECKLIST: ChecklistFlags = {
+  agreement_signed: false,
+  brochure_uploaded: false,
+  payment_done: false,
+};
+
 interface AdminData {
-  partners: Array<{ partner_id: string; display_name: string; partner_type: string; kyc_status: string; rera_ref: string | null }>;
+  partners: Array<{
+    partner_id: string;
+    display_name: string;
+    partner_type: string;
+    kyc_status: string;
+    kyc_submitted_at?: string | null;
+    rera_ref: string | null;
+    email?: string | null;
+    mobile?: string | null;
+    kyc_doc_count?: number;
+  }>;
   agencies: Array<{ agency_id: string; trade_name: string; city: string; verification_status: string; rera_ref: string | null }>;
-  builders: Array<{ builder_id: string; brand_name: string; city: string; registration_ref: string; verification_status: string }>;
+  builders: Array<{
+    builder_id: string;
+    brand_name: string;
+    city: string;
+    registration_ref: string;
+    verification_status: string;
+    verification_checklist?: ApprovalChecklist | null;
+  }>;
   pending_projects?: PendingProjectRow[];
+  pending_project_changes?: ProjectChangeRequestItem[];
   support_tickets: Array<{ ticket_id: string; raised_by_name: string; category: string; subject: string; status: string; created_at: string }>;
   notifications: Array<{ notification_id: string; channel: string; template_code: string; summary: string; status: string; sent_at: string }>;
   audit_logs: Array<{ audit_id: string; actor_name: string; entity_type: string; entity_id: string; action: string; before_json: unknown; after_json: unknown; created_at: string }>;
+}
+
+const CHANGE_FIELD_LABELS: Record<string, string> = {
+  project_name: 'Project Name',
+  category: 'Category',
+  build_type: 'Build Type',
+  city: 'City',
+  address: 'Address',
+  rera_ref: 'RERA Reference',
+  summary: 'Summary',
+  commission_release_pct: 'Commission Release %',
+  mrp_per_sqyd: 'MRP per sq yd',
+  freelancer_rate_per_sqyd: 'Freelancer Rate per sq yd',
+  route: 'Mandate Route',
+  rate_type: 'Rate Type',
+  rate_value: 'Rate Value',
+  partner_share_pct: 'Partner Share %',
+  protection_days: 'Protection Days',
+  trigger_code: 'Payout Trigger',
+};
+
+function formatChangeValue(key: string, value: unknown): string {
+  if (value === null || value === undefined || value === '') return '—';
+  if (key === 'mrp_per_sqyd' || key === 'freelancer_rate_per_sqyd') {
+    const num = Number(value);
+    return Number.isFinite(num) ? `${formatINR(num).replace(/\.00$/, '')} / sq yd` : String(value);
+  }
+  if (key === 'commission_release_pct' || key === 'partner_share_pct') {
+    return `${String(value)}%`;
+  }
+  if (key === 'protection_days') {
+    return `${String(value)} days`;
+  }
+  if (key === 'category' || key === 'build_type' || key === 'route' || key === 'rate_type' || key === 'trigger_code') {
+    return humanize(String(value));
+  }
+  return String(value);
 }
 
 export function AdminView({ user, onDataChanged }: AdminViewProps) {
@@ -58,6 +137,8 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
     isMaster ? 'master' : canManagePolicies ? 'policies' : 'builders'
   );
   const [selectedBuilderId, setSelectedBuilderId] = useState<string | null>(null);
+  const [selectedPartnerId, setSelectedPartnerId] = useState<string | null>(null);
+  const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -72,6 +153,10 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
   const [tiers, setTiers] = useState<TierConfig[]>([]);
   const [savingTiers, setSavingTiers] = useState(false);
   const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
+  const [changeReviewNotes, setChangeReviewNotes] = useState<Record<string, string>>({});
+  const [busyChangeId, setBusyChangeId] = useState<string | null>(null);
+  const [projectChecklists, setProjectChecklists] = useState<Record<string, ChecklistFlags>>({});
+  const [builderChecklists, setBuilderChecklists] = useState<Record<string, ChecklistFlags>>({});
   const [referral, setReferral] = useState<ReferralProgram>({
     enabled: true,
     reward_type: 'CASH',
@@ -449,39 +534,174 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
     }
   }
 
-  async function handleProjectApproval(projectId: string, status: 'ACTIVE' | 'REJECTED') {
+  function getProjectChecklist(projectId: string): ChecklistFlags {
+    return projectChecklists[projectId] || EMPTY_CHECKLIST;
+  }
+
+  function toggleProjectChecklist(projectId: string, field: keyof ChecklistFlags) {
+    setProjectChecklists((prev) => {
+      const current = prev[projectId] || EMPTY_CHECKLIST;
+      return {
+        ...prev,
+        [projectId]: {
+          ...current,
+          [field]: !current[field],
+        },
+      };
+    });
+  }
+
+  function getBuilderChecklist(builderId: string): ChecklistFlags {
+    return builderChecklists[builderId] || EMPTY_CHECKLIST;
+  }
+
+  function toggleBuilderChecklist(builderId: string, field: keyof ChecklistFlags) {
+    setBuilderChecklists((prev) => {
+      const current = prev[builderId] || EMPTY_CHECKLIST;
+      return {
+        ...prev,
+        [builderId]: {
+          ...current,
+          [field]: !current[field],
+        },
+      };
+    });
+  }
+
+  async function handleProjectChangeDecision(
+    reqItem: ProjectChangeRequestItem,
+    decision: 'approve' | 'reject'
+  ) {
+    const reqId = reqItem.change_request_id;
+    setError('');
+    setNotice('');
+    setBusyChangeId(reqId);
+    try {
+      const note = (changeReviewNotes[reqId] || '').trim();
+      await apiFetch(`/api/admin/project-change-requests/${reqId}/${decision}`, {
+        method: 'POST',
+        body: JSON.stringify({ note: note || undefined }),
+      });
+      setChangeReviewNotes((prev) => {
+        const next = { ...prev };
+        delete next[reqId];
+        return next;
+      });
+      setNotice(
+        decision === 'approve'
+          ? `Updates for "${reqItem.project_name}" approved and published live.`
+          : `Updates for "${reqItem.project_name}" rejected. Live details remain unchanged.`
+      );
+      await loadAdmin();
+      onDataChanged();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : `Unable to ${decision} project change request.`
+      );
+    } finally {
+      setBusyChangeId(null);
+    }
+  }
+
+  async function handleProjectApproval(
+    proj: PendingProjectRow,
+    status: 'ACTIVE' | 'REJECTED'
+  ) {
+    const projectId = proj.project_id;
     setError('');
     setNotice('');
     const note = (approvalNotes[projectId] || '').trim();
+    const checklist = getProjectChecklist(projectId);
+    if (
+      status === 'ACTIVE' &&
+      (!checklist.agreement_signed || !checklist.brochure_uploaded || !checklist.payment_done)
+    ) {
+      setError('Please check Agreement signed, Brochure uploaded, and Payment done before approving this project.');
+      return;
+    }
+    setBusyApprovalId(projectId);
     try {
+      let verifiedBuilderFirst = false;
+      if (
+        status === 'ACTIVE' &&
+        proj.builder_id &&
+        proj.builder_verification !== 'VERIFIED'
+      ) {
+        await apiFetch('/api/admin/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            entity_type: 'BUILDER',
+            entity_id: proj.builder_id,
+            status: 'VERIFIED',
+            checklist,
+          }),
+        });
+        verifiedBuilderFirst = true;
+      }
+
       await apiFetch(`/api/projects/${projectId}/approval`, {
         method: 'POST',
-        body: JSON.stringify({ status, note: note || undefined }),
+        body: JSON.stringify({
+          status,
+          note: note || undefined,
+          checklist,
+        }),
       });
       setApprovalNotes((prev) => {
         const next = { ...prev };
         delete next[projectId];
         return next;
       });
+      setProjectChecklists((prev) => {
+        const next = { ...prev };
+        delete next[projectId];
+        return next;
+      });
       setNotice(
         status === 'ACTIVE'
-          ? 'Project approved and published live.'
+          ? verifiedBuilderFirst
+            ? `${proj.builder_name} verified and "${proj.project_name}" approved live.`
+            : 'Project approved and published live.'
           : 'Project rejected and builder notified.'
       );
       await loadAdmin();
       onDataChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update project approval status.');
+    } finally {
+      setBusyApprovalId(null);
     }
   }
 
   async function handleVerify(entityType: 'PARTNER' | 'BUILDER' | 'AGENCY', entityId: string, status: 'VERIFIED' | 'REJECTED') {
     setError('');
+    setNotice('');
+    const checklist = entityType === 'BUILDER' ? getBuilderChecklist(entityId) : undefined;
+    if (
+      entityType === 'BUILDER' &&
+      status === 'VERIFIED' &&
+      (!checklist?.agreement_signed || !checklist?.brochure_uploaded || !checklist?.payment_done)
+    ) {
+      setError('Please check Agreement signed, Brochure uploaded, and Payment done before verifying this builder.');
+      return;
+    }
     try {
       await apiFetch('/api/admin/verify', {
         method: 'POST',
-        body: JSON.stringify({ entity_type: entityType, entity_id: entityId, status }),
+        body: JSON.stringify({
+          entity_type: entityType,
+          entity_id: entityId,
+          status,
+          ...(checklist ? { checklist } : {}),
+        }),
       });
+      if (entityType === 'BUILDER') {
+        setBuilderChecklists((prev) => {
+          const next = { ...prev };
+          delete next[entityId];
+          return next;
+        });
+      }
       setNotice(`${humanize(entityType)} marked ${humanize(status)}. Audit entry appended.`);
       await loadAdmin();
       onDataChanged();
@@ -535,9 +755,9 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
     );
   }
 
-  const pendingApprovalCount = (data?.pending_projects || []).filter(
-    (p) => p.status === 'PENDING_APPROVAL'
-  ).length;
+  const pendingApprovalCount =
+    (data?.pending_projects || []).filter((p) => p.status === 'PENDING_APPROVAL').length +
+    (data?.pending_project_changes || []).filter((r) => r.status === 'PENDING').length;
   const tabs: Array<['master' | 'builders' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit', string]> = [];
   if (isMaster) tabs.push(['master', 'Master Controls']);
   if (data || isMaster) {
@@ -1055,6 +1275,121 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
 
       {subTab === 'queues' && data && (
         <div className="space-y-6">
+          {/* Approved Project Edit Requests (Before -> After Diff Approval Queue) */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900">
+                Project Change Approvals ({(data.pending_project_changes || []).filter((r) => r.status === 'PENDING').length} pending)
+              </h2>
+              <span className="text-[11px] text-slate-500">
+                Edits to live approved projects stay hidden from partners until approved here
+              </span>
+            </div>
+            {(data.pending_project_changes || []).length === 0 ? (
+              <p className="mt-3 text-xs text-slate-500">
+                No pending edits on live approved projects.
+              </p>
+            ) : (
+              <ul className="mt-3 divide-y divide-slate-100 text-xs">
+                {(data.pending_project_changes || []).map((reqItem) => {
+                  const changedKeys = Object.keys(reqItem.changes || {});
+                  const isPending = reqItem.status === 'PENDING';
+                  return (
+                    <li key={reqItem.change_request_id} className="space-y-3 py-4">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <p className="font-semibold text-slate-900">
+                            {reqItem.project_name}
+                            <span className="ml-2 font-normal text-slate-500">
+                              · {reqItem.builder_name} · {reqItem.city}
+                            </span>
+                          </p>
+                          <p className="font-mono text-[11px] text-slate-500">
+                            {humanize(reqItem.category)} · RERA: {reqItem.rera_ref} · Submitted by {reqItem.submitted_by_name} · {formatDate(reqItem.submitted_at)}
+                          </p>
+                        </div>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                            isPending
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-red-100 text-red-700'
+                          }`}
+                        >
+                          {humanize(reqItem.status)}
+                        </span>
+                      </div>
+
+                      <div className="overflow-x-auto rounded-lg border border-slate-200">
+                        <table className="w-full text-left text-[11px]">
+                          <thead className="bg-slate-50 text-slate-600">
+                            <tr>
+                              <th className="px-3 py-2 font-semibold">Field</th>
+                              <th className="px-3 py-2 font-semibold">Current (Live)</th>
+                              <th className="px-3 py-2 font-semibold">Requested (New)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {changedKeys.map((key) => (
+                              <tr key={key}>
+                                <td className="whitespace-nowrap px-3 py-2 font-medium text-slate-800">
+                                  {CHANGE_FIELD_LABELS[key] || humanize(key)}
+                                </td>
+                                <td className="px-3 py-2 text-slate-500">
+                                  {formatChangeValue(key, reqItem.previous?.[key])}
+                                </td>
+                                <td className="px-3 py-2 font-semibold text-[#047857]">
+                                  {formatChangeValue(key, reqItem.changes?.[key])}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {!isPending && reqItem.review_note && (
+                        <p className="text-[11px] text-slate-600">
+                          Review note: {reqItem.review_note}
+                        </p>
+                      )}
+
+                      {canApproveProjects && isPending && (
+                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/50 p-3">
+                          <input
+                            value={changeReviewNotes[reqItem.change_request_id] || ''}
+                            onChange={(e) =>
+                              setChangeReviewNotes((prev) => ({
+                                ...prev,
+                                [reqItem.change_request_id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Optional approval or rejection note for builder..."
+                            className="min-w-[220px] flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-900"
+                          />
+                          <button
+                            type="button"
+                            disabled={busyChangeId === reqItem.change_request_id}
+                            onClick={() => handleProjectChangeDecision(reqItem, 'approve')}
+                            className="rounded-md bg-[#047857] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#065F46] disabled:opacity-60"
+                          >
+                            {busyChangeId === reqItem.change_request_id ? 'Processing...' : 'Approve & Publish'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyChangeId === reqItem.change_request_id}
+                            onClick={() => handleProjectChangeDecision(reqItem, 'reject')}
+                            className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
           {/* Builder Project Approval Queue */}
           <div className="rounded-xl border border-slate-200 bg-white p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1071,61 +1406,194 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
               </p>
             ) : (
               <ul className="mt-3 divide-y divide-slate-100 text-xs">
-                {(data.pending_projects || []).map((proj) => (
-                  <li key={proj.project_id} className="space-y-2.5 py-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <p className="font-semibold text-slate-900">
-                          {proj.project_name}
-                          <span className="ml-2 font-normal text-slate-500">
-                            · {proj.builder_name} · {proj.city}
-                          </span>
-                        </p>
-                        <p className="mt-0.5 font-mono text-[11px] text-slate-500">
-                          {humanize(proj.category)} · RERA: {proj.rera_ref} · {formatDate(proj.created_at)}
-                        </p>
-                        {proj.approval_note && (
-                          <p className="mt-1 text-[11px] text-slate-600">
-                            Note: {proj.approval_note}
+                {(data.pending_projects || []).map((proj) => {
+                  const cl = getProjectChecklist(proj.project_id);
+                  const allChecked = cl.agreement_signed && cl.brochure_uploaded && cl.payment_done;
+                  const builderVerified = proj.builder_verification === 'VERIFIED';
+                  const photos = proj.photos || [];
+                  const brochures = proj.brochures || [];
+                  const canClickApprove = allChecked && builderVerified;
+                  return (
+                    <li key={proj.project_id} className="space-y-3 py-4">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="font-semibold text-slate-900">
+                              {proj.project_name}
+                              <span className="ml-2 font-normal text-slate-500">
+                                · {proj.builder_name} · {proj.city}
+                              </span>
+                            </p>
+                            {!builderVerified && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                                Builder unverified
+                              </span>
+                            )}
+                          </div>
+                          <p className="font-mono text-[11px] text-slate-500">
+                            {humanize(proj.category)} · RERA: {proj.rera_ref} · {formatDate(proj.created_at)}
                           </p>
-                        )}
-                      </div>
-                      <span
-                        className={`font-semibold ${
-                          proj.status === 'PENDING_APPROVAL' ? 'text-amber-700' : 'text-red-700'
-                        }`}
-                      >
-                        {humanize(proj.status)}
-                      </span>
-                    </div>
-                    {canApproveProjects && proj.status === 'PENDING_APPROVAL' && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          value={approvalNotes[proj.project_id] || ''}
-                          onChange={(e) =>
-                            setApprovalNotes((prev) => ({ ...prev, [proj.project_id]: e.target.value }))
-                          }
-                          placeholder="Optional approval or rejection note for builder..."
-                          className="min-w-[220px] flex-1 rounded-md border border-slate-300 px-2.5 py-1.5 text-[11px] text-slate-900"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleProjectApproval(proj.project_id, 'ACTIVE')}
-                          className="rounded-md bg-[#047857] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#065F46]"
+                          {(proj.summary || proj.address) && (
+                            <p className="max-w-3xl text-[11px] text-slate-600">
+                              {proj.summary || proj.address}
+                            </p>
+                          )}
+                          {proj.approval_note && (
+                            <p className="text-[11px] text-slate-600">
+                              Note: {proj.approval_note}
+                            </p>
+                          )}
+                        </div>
+                        <span
+                          className={`font-semibold ${
+                            proj.status === 'PENDING_APPROVAL' ? 'text-amber-700' : 'text-red-700'
+                          }`}
                         >
-                          Approve Live
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleProjectApproval(proj.project_id, 'REJECTED')}
-                          className="rounded-md border border-slate-300 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
-                        >
-                          Reject
-                        </button>
+                          {humanize(proj.status)}
+                        </span>
                       </div>
-                    )}
-                  </li>
-                ))}
+
+                      {/* Uploaded Pictures & Brochures */}
+                      {(photos.length > 0 || brochures.length > 0) && (
+                        <div className="flex flex-wrap items-start gap-3 rounded-lg border border-slate-200 bg-slate-50/60 p-3">
+                          {photos.length > 0 && (
+                            <div className="space-y-1">
+                              <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                Pictures ({photos.length})
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {photos.map((ph) => {
+                                  const src = ph.url || ph.storage_key || ph.asset_url || '';
+                                  return (
+                                    <a
+                                      key={ph.media_id}
+                                      href={src}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="block overflow-hidden rounded-md border border-slate-200 bg-white"
+                                      title={ph.title}
+                                    >
+                                      <img
+                                        src={src}
+                                        alt={ph.title}
+                                        referrerPolicy="no-referrer"
+                                        className="h-14 w-20 object-cover"
+                                      />
+                                    </a>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                          {brochures.length > 0 && (
+                            <div className="space-y-1">
+                              <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                Brochure ({brochures.length})
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {brochures.map((b) => {
+                                  const href = b.url || b.storage_key || b.asset_url || '';
+                                  return (
+                                    <a
+                                      key={b.media_id}
+                                      href={href}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#0F766E] hover:bg-slate-50 hover:underline"
+                                    >
+                                      <FileText className="h-3.5 w-3.5 shrink-0" />
+                                      <span className="max-w-[180px] truncate">{b.title || 'View Brochure'}</span>
+                                    </a>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {canApproveProjects && proj.status === 'PENDING_APPROVAL' && (
+                        <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/40 p-3">
+                          <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-800">
+                              <input
+                                type="checkbox"
+                                checked={cl.agreement_signed}
+                                onChange={() => toggleProjectChecklist(proj.project_id, 'agreement_signed')}
+                                className="accent-[#047857]"
+                              />
+                              <span>Agreement signed</span>
+                            </label>
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-800">
+                              <input
+                                type="checkbox"
+                                checked={cl.brochure_uploaded}
+                                onChange={() => toggleProjectChecklist(proj.project_id, 'brochure_uploaded')}
+                                className="accent-[#047857]"
+                              />
+                              <span>Brochure uploaded</span>
+                            </label>
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-800">
+                              <input
+                                type="checkbox"
+                                checked={cl.payment_done}
+                                onChange={() => toggleProjectChecklist(proj.project_id, 'payment_done')}
+                                className="accent-[#047857]"
+                              />
+                              <span>Payment done</span>
+                            </label>
+                          </div>
+
+                          {!builderVerified && (
+                            <p className="text-[11px] font-medium text-amber-800">
+                              {allChecked
+                                ? `All checks confirmed — clicking below will verify ${proj.builder_name} and publish this project live.`
+                                : `${proj.builder_name} is still unverified. Check all 3 boxes below to verify the builder and approve this project live.`}
+                            </p>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              value={approvalNotes[proj.project_id] || ''}
+                              onChange={(e) =>
+                                setApprovalNotes((prev) => ({ ...prev, [proj.project_id]: e.target.value }))
+                              }
+                              placeholder="Optional approval or rejection note for builder..."
+                              className="min-w-[220px] flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-900"
+                            />
+                            <button
+                              type="button"
+                              disabled={!allChecked || busyApprovalId === proj.project_id}
+                              onClick={() => handleProjectApproval(proj, 'ACTIVE')}
+                              title={
+                                !allChecked
+                                  ? 'Check Agreement signed, Brochure uploaded, and Payment done to enable Approve'
+                                  : !builderVerified
+                                  ? `Verify ${proj.builder_name} and publish live`
+                                  : 'Approve and publish live'
+                              }
+                              className="rounded-md bg-[#047857] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#065F46] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+                            >
+                              {busyApprovalId === proj.project_id
+                                ? 'Approving...'
+                                : !builderVerified
+                                ? 'Verify Builder & Approve Live'
+                                : 'Approve Live'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyApprovalId === proj.project_id}
+                              onClick={() => handleProjectApproval(proj, 'REJECTED')}
+                              className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -1138,8 +1606,30 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
                 <li key={pt.partner_id} className="space-y-2 py-3">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <p className="font-medium text-slate-900">{pt.display_name}</p>
-                      <p className="font-mono text-[11px] text-slate-500">{humanize(pt.partner_type)} · {pt.rera_ref || 'No RERA'}</p>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPartnerId(pt.partner_id)}
+                        className="text-left font-semibold text-slate-900 hover:text-[#0F766E] hover:underline"
+                      >
+                        {pt.display_name}
+                      </button>
+                      <p className="font-mono text-[11px] text-slate-500">
+                        {humanize(pt.partner_type)} · {pt.rera_ref || 'No RERA'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPartnerId(pt.partner_id)}
+                        className="mt-0.5 text-[11px] font-medium text-[#0F766E] hover:underline"
+                      >
+                        {(pt.kyc_doc_count || 0) > 0
+                          ? `View profile & ${pt.kyc_doc_count} doc(s)`
+                          : 'View profile & documents'}
+                      </button>
+                      {pt.kyc_status === 'PENDING' && pt.kyc_submitted_at && (
+                        <p className="mt-1 inline-flex rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-bold text-[#0F766E] ring-1 ring-[#C7E6DF]">
+                          Submitted {formatDate(pt.kyc_submitted_at)}
+                        </p>
+                      )}
                     </div>
                     <span className={`font-medium ${pt.kyc_status === 'VERIFIED' ? 'text-emerald-700' : pt.kyc_status === 'REJECTED' ? 'text-red-700' : 'text-amber-700'}`}>
                       {humanize(pt.kyc_status)}
@@ -1147,8 +1637,20 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
                   </div>
                   {canVerify && pt.kyc_status === 'PENDING' && (
                     <div className="flex gap-2">
-                      <button type="button" onClick={() => handleVerify('PARTNER', pt.partner_id, 'VERIFIED')} className="rounded-md bg-[#EE2A24] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#C81E19]">Approve</button>
-                      <button type="button" onClick={() => handleVerify('PARTNER', pt.partner_id, 'REJECTED')} className="rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700">Reject</button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPartnerId(pt.partner_id)}
+                        className="rounded-md bg-[#0F766E] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0D625C]"
+                      >
+                        Review &amp; Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleVerify('PARTNER', pt.partner_id, 'REJECTED')}
+                        className="rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700"
+                      >
+                        Reject
+                      </button>
                     </div>
                   )}
                 </li>
@@ -1159,34 +1661,87 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
           <div className="rounded-xl border border-slate-200 bg-white p-5">
             <h2 className="text-sm font-semibold text-slate-900">Builder Organisations</h2>
             <ul className="mt-3 divide-y divide-slate-100 text-xs">
-              {data.builders.map((b) => (
-                <li key={b.builder_id} className="space-y-2 py-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedBuilderId(b.builder_id);
-                          setSubTab('builders');
-                        }}
-                        className="text-left font-medium text-slate-900 hover:text-[#0F766E] hover:underline"
-                      >
-                        {b.brand_name}
-                      </button>
-                      <p className="font-mono text-[11px] text-slate-500">{b.city} · {b.registration_ref}</p>
+              {data.builders.map((b) => {
+                const cl = getBuilderChecklist(b.builder_id);
+                const allChecked = cl.agreement_signed && cl.brochure_uploaded && cl.payment_done;
+                return (
+                  <li key={b.builder_id} className="space-y-2.5 py-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedBuilderId(b.builder_id);
+                            setSubTab('builders');
+                          }}
+                          className="text-left font-medium text-slate-900 hover:text-[#0F766E] hover:underline"
+                        >
+                          {b.brand_name}
+                        </button>
+                        <p className="font-mono text-[11px] text-slate-500">{b.city} · {b.registration_ref}</p>
+                      </div>
+                      <span className={`font-medium ${b.verification_status === 'VERIFIED' ? 'text-emerald-700' : 'text-amber-700'}`}>
+                        {humanize(b.verification_status)}
+                      </span>
                     </div>
-                    <span className={`font-medium ${b.verification_status === 'VERIFIED' ? 'text-emerald-700' : 'text-amber-700'}`}>
-                      {humanize(b.verification_status)}
-                    </span>
-                  </div>
-                  {canVerify && b.verification_status === 'PENDING' && (
-                    <div className="flex gap-2">
-                      <button type="button" onClick={() => handleVerify('BUILDER', b.builder_id, 'VERIFIED')} className="rounded-md bg-[#EE2A24] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#C81E19]">Approve</button>
-                      <button type="button" onClick={() => handleVerify('BUILDER', b.builder_id, 'REJECTED')} className="rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700">Reject</button>
-                    </div>
-                  )}
-                </li>
-              ))}
+                    {canVerify && b.verification_status === 'PENDING' && (
+                      <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/50 p-2.5">
+                        <div className="space-y-1.5">
+                          <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-800">
+                            <input
+                              type="checkbox"
+                              checked={cl.agreement_signed}
+                              onChange={() => toggleBuilderChecklist(b.builder_id, 'agreement_signed')}
+                              className="accent-[#047857]"
+                            />
+                            <span>Agreement signed</span>
+                          </label>
+                          <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-800">
+                            <input
+                              type="checkbox"
+                              checked={cl.brochure_uploaded}
+                              onChange={() => toggleBuilderChecklist(b.builder_id, 'brochure_uploaded')}
+                              className="accent-[#047857]"
+                            />
+                            <span>Brochure uploaded</span>
+                          </label>
+                          <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-800">
+                            <input
+                              type="checkbox"
+                              checked={cl.payment_done}
+                              onChange={() => toggleBuilderChecklist(b.builder_id, 'payment_done')}
+                              className="accent-[#047857]"
+                            />
+                            <span>Payment done</span>
+                          </label>
+                        </div>
+                        <div className="flex gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={!allChecked}
+                            onClick={() => handleVerify('BUILDER', b.builder_id, 'VERIFIED')}
+                            title={
+                              allChecked
+                                ? 'Verify builder organisation'
+                                : 'Check all 3 boxes before approving'
+                            }
+                            className="rounded-md bg-[#047857] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#065F46] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleVerify('BUILDER', b.builder_id, 'REJECTED')}
+                            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </div>
 
@@ -1443,6 +1998,19 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
           </div>
         );
       })()}
+
+      {selectedPartnerId && (
+        <PartnerKycModal
+          partnerId={selectedPartnerId}
+          canVerify={canVerify}
+          onClose={() => setSelectedPartnerId(null)}
+          onVerified={async (status) => {
+            setNotice(`Partner KYC marked ${humanize(status)}. Audit entry appended.`);
+            await loadAdmin();
+            onDataChanged();
+          }}
+        />
+      )}
     </div>
   );
 }

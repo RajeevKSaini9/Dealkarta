@@ -1,7 +1,36 @@
-import { useState, type FormEvent } from 'react';
-import { Lock, ShieldCheck, UserPlus, X } from 'lucide-react';
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  ArrowLeft,
+  Building2,
+  FileText,
+  Lock,
+  MailCheck,
+  RefreshCw,
+  ShieldCheck,
+  Upload,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api';
-import type { AuthStatus, AuthUser } from '../types';
+import type { AuthStatus, AuthUser, KycDocType } from '../types';
+
+const KYC_DOC_OPTIONS: Array<{ value: KycDocType; label: string }> = [
+  { value: 'PAN_CARD', label: 'PAN Card' },
+  { value: 'AADHAAR_ID', label: 'Aadhaar / ID Proof' },
+  { value: 'RERA_CERT', label: 'RERA Certificate' },
+  { value: 'BANK_CHEQUE', label: 'Cancelled Cheque / Bank Proof' },
+  { value: 'GST_CERT', label: 'GST Certificate' },
+  { value: 'OTHER', label: 'Other Document' },
+];
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`Unable to read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
 
 interface AuthPanelProps {
   authStatus: AuthStatus | null;
@@ -10,24 +39,116 @@ interface AuthPanelProps {
   inline?: boolean;
 }
 
+interface OtpResponse {
+  otp_sent: boolean;
+  email: string;
+  account_role: 'PARTNER' | 'BUILDER';
+  expires_at: string;
+  email_delivered: boolean;
+  email_mode: 'smtp' | 'preview';
+  email_error?: string | null;
+  preview_otp?: string | null;
+}
+
 export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: AuthPanelProps) {
   const defaultMode: 'claim' | 'login' | 'register' = authStatus?.bootstrap_available
     ? 'claim'
     : 'login';
   const [mode, setMode] = useState<'claim' | 'login' | 'register'>(defaultMode);
+  const [registerRole, setRegisterRole] = useState<'PARTNER' | 'BUILDER'>('PARTNER');
+  const [otpStep, setOtpStep] = useState<'form' | 'verify'>('form');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpEmail, setOtpEmail] = useState('');
+  const [otpExpiresAt, setOtpExpiresAt] = useState<string | null>(null);
+  const [otpDelivered, setOtpDelivered] = useState(false);
+  const [previewOtp, setPreviewOtp] = useState<string | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
+
+  // Common fields
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [mobile, setMobile] = useState('');
   const [password, setPassword] = useState('');
+
+  // Partner fields
   const [partnerType, setPartnerType] = useState<'FREELANCER' | 'CONSULTANT' | 'DEALER'>('CONSULTANT');
   const [reraRef, setReraRef] = useState('');
+  const [panRef, setPanRef] = useState('');
+  const [gstRef, setGstRef] = useState('');
   const [referralCode, setReferralCode] = useState('');
+  const [pendingDocType, setPendingDocType] = useState<KycDocType>('PAN_CARD');
+  const [kycFiles, setKycFiles] = useState<Array<{ doc_type: KycDocType; file: File }>>([]);
+
+  // Builder fields
+  const [builderBrandName, setBuilderBrandName] = useState('');
+  const [builderLegalName, setBuilderLegalName] = useState('');
+  const [builderRegRef, setBuilderRegRef] = useState('');
+  const [builderCity, setBuilderCity] = useState('');
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = window.setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [resendCooldown]);
+
+  function resetOtpState() {
+    setOtpStep('form');
+    setOtpCode('');
+    setOtpEmail('');
+    setOtpExpiresAt(null);
+    setOtpDelivered(false);
+    setPreviewOtp(null);
+    setResendCooldown(0);
+    setNotice('');
+  }
+
+  async function uploadQueuedKycFiles() {
+    if (kycFiles.length === 0) return;
+    const uploadedDocs: Array<{
+      doc_type: KycDocType;
+      title: string;
+      filename: string;
+      mime_type: string;
+    }> = [];
+    for (const item of kycFiles) {
+      const dataUrl = await fileToBase64(item.file);
+      const up = await apiFetch<{
+        filename: string;
+        mime_type: string;
+        original_name: string;
+      }>('/api/uploads/kyc-doc', {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: item.file.name,
+          mime_type: item.file.type,
+          content_base64: dataUrl,
+        }),
+      });
+      const label =
+        KYC_DOC_OPTIONS.find((o) => o.value === item.doc_type)?.label || item.doc_type;
+      uploadedDocs.push({
+        doc_type: item.doc_type,
+        title: `${label} — ${up.original_name}`,
+        filename: up.filename,
+        mime_type: up.mime_type,
+      });
+    }
+    await apiFetch('/api/partners/kyc-documents', {
+      method: 'POST',
+      body: JSON.stringify({ documents: uploadedDocs }),
+    });
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
+    setNotice('');
     setBusy(true);
     try {
       if (mode === 'claim') {
@@ -38,20 +159,67 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
         setAuthToken(res.token);
         onAuthenticated(res.user);
       } else if (mode === 'register') {
-        const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/register', {
-          method: 'POST',
-          body: JSON.stringify({
-            full_name: fullName,
-            email,
-            mobile,
-            password,
-            partner_type: partnerType,
-            rera_ref: reraRef || undefined,
-            referral_code: referralCode.trim() || undefined,
-          }),
-        });
-        setAuthToken(res.token);
-        onAuthenticated(res.user);
+        if (otpStep === 'form') {
+          const payload =
+            registerRole === 'BUILDER'
+              ? {
+                  account_role: 'BUILDER',
+                  full_name: fullName.trim(),
+                  email: email.trim(),
+                  mobile: mobile.trim(),
+                  password,
+                  brand_name: builderBrandName.trim(),
+                  legal_name: builderLegalName.trim(),
+                  registration_ref: builderRegRef.trim().toUpperCase(),
+                  city: builderCity.trim(),
+                }
+              : {
+                  account_role: 'PARTNER',
+                  full_name: fullName.trim(),
+                  email: email.trim(),
+                  mobile: mobile.trim(),
+                  password,
+                  partner_type: partnerType,
+                  pan_ref: panRef.trim() || undefined,
+                  gst_ref: gstRef.trim() || undefined,
+                  rera_ref: reraRef.trim() || undefined,
+                  referral_code: referralCode.trim() || undefined,
+                };
+
+          const res = await apiFetch<OtpResponse>('/api/auth/register/request-otp', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          setOtpEmail(res.email);
+          setOtpExpiresAt(res.expires_at);
+          setOtpDelivered(res.email_delivered);
+          setPreviewOtp(res.preview_otp || null);
+          setOtpCode('');
+          setOtpStep('verify');
+          setResendCooldown(30);
+          setNotice(
+            res.email_delivered
+              ? `A 6-digit OTP has been emailed to ${res.email}. Verify it below to activate your account.`
+              : `Email delivery (SMTP) is not configured yet in this preview. Verify using the OTP code below to finish creating your account.`
+          );
+        } else {
+          const res = await apiFetch<{
+            token: string;
+            user: AuthUser;
+            account_role: 'PARTNER' | 'BUILDER';
+          }>('/api/auth/register/verify-otp', {
+            method: 'POST',
+            body: JSON.stringify({
+              email: otpEmail || email.trim(),
+              otp: otpCode.trim(),
+            }),
+          });
+          setAuthToken(res.token);
+          if (res.account_role === 'PARTNER' && kycFiles.length > 0) {
+            await uploadQueuedKycFiles();
+          }
+          onAuthenticated(res.user);
+        }
       } else {
         const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
           method: 'POST',
@@ -67,12 +235,38 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
     }
   }
 
+  async function handleResendOtp() {
+    if (!otpEmail || resendCooldown > 0 || busy) return;
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const res = await apiFetch<OtpResponse>('/api/auth/register/resend-otp', {
+        method: 'POST',
+        body: JSON.stringify({ email: otpEmail }),
+      });
+      setOtpExpiresAt(res.expires_at);
+      setOtpDelivered(res.email_delivered);
+      setPreviewOtp(res.preview_otp || null);
+      setResendCooldown(30);
+      setNotice(
+        res.email_delivered
+          ? `A fresh 6-digit OTP has been sent to ${res.email}.`
+          : `A fresh OTP has been generated for ${res.email}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to resend OTP.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const card = (
     <div className="w-full max-w-md overflow-hidden rounded-xl border border-slate-200 bg-white">
       <div className="relative h-28 w-full overflow-hidden bg-amber-950">
         <img
           src="/assets/aistudio/WhatsApp_Image_2026-12-27_at_13.15.20_e8e13f6b.jpeg"
-          alt="DealKarta Real Estate Freelancer Portal"
+          alt="DealKarta Real Estate Portal"
           referrerPolicy="no-referrer"
           className="h-full w-full object-cover object-center"
         />
@@ -87,203 +281,544 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
           </button>
         )}
       </div>
-      <div className="p-6">
-      <div className="mb-5 flex items-start justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-semibold tracking-tight text-slate-900">
-            {mode === 'claim'
-              ? 'Claim Master Account'
-              : mode === 'register'
-              ? 'Register Partner Account'
-              : 'Sign in to DealKarta'}
-          </h2>
-          <p className="mt-1 text-sm text-slate-600">
-            {mode === 'claim'
-              ? 'Create the Master account with full rights to configure the platform, toggle Live Platform Ledger visibility, and assign Admin permissions.'
-              : mode === 'register'
-              ? 'Onboard as a real estate freelancer or channel partner with KYC verification and RERA tracking.'
-              : 'Access your role-scoped DealKarta workspace using a server-verified session token.'}
-          </p>
+      <div className="max-h-[calc(100vh-10rem)] overflow-y-auto p-6">
+        <div className="mb-5 flex items-start justify-between gap-4">
+          <div>
+            <h2 className="text-xl font-semibold tracking-tight text-slate-900">
+              {mode === 'claim'
+                ? 'Claim Master Account'
+                : mode === 'register'
+                ? otpStep === 'verify'
+                  ? 'Verify Your Email OTP'
+                  : registerRole === 'BUILDER'
+                  ? 'Register Builder Account'
+                  : 'Register Partner Account'
+                : 'Sign in to DealKarta'}
+            </h2>
+            <p className="mt-1 text-sm text-slate-600">
+              {mode === 'claim'
+                ? 'Create the Master account with full rights to configure the platform, toggle Live Platform Ledger visibility, and assign Admin permissions.'
+                : mode === 'register'
+                ? otpStep === 'verify'
+                  ? 'Enter the 6-digit OTP sent to your email. Your account is created and activated only after confirmation.'
+                  : registerRole === 'BUILDER'
+                  ? 'Onboard your developer company with email OTP confirmation before accessing the Builder Portal.'
+                  : 'Onboard as a real estate freelancer or channel partner with email OTP confirmation and KYC tracking.'
+                : 'Access your role-scoped DealKarta workspace using a server-verified session token.'}
+            </p>
+          </div>
         </div>
-      </div>
 
-      <div className="mb-5 flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-        {authStatus?.bootstrap_available && (
+        <div className="mb-5 flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+          {authStatus?.bootstrap_available && (
+            <button
+              type="button"
+              onClick={() => {
+                setMode('claim');
+                setError('');
+                resetOtpState();
+              }}
+              className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mode === 'claim'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Claim Master
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
-              setMode('claim');
+              setMode('login');
               setError('');
+              resetOtpState();
             }}
             className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              mode === 'claim'
+              mode === 'login'
                 ? 'bg-white text-slate-900 shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Claim Master
+            Sign In
           </button>
-        )}
-        <button
-          type="button"
-          onClick={() => {
-            setMode('login');
-            setError('');
-          }}
-          className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-            mode === 'login'
-              ? 'bg-white text-slate-900 shadow-sm'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          Sign In
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setMode('register');
-            setError('');
-          }}
-          className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-            mode === 'register'
-              ? 'bg-white text-slate-900 shadow-sm'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          Register Partner
-        </button>
-      </div>
-
-      <form onSubmit={handleSubmit} className="space-y-4">
-        {(mode === 'claim' || mode === 'register') && (
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-700">Full Name</label>
-            <input
-              type="text"
-              required
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              placeholder="e.g. Rajeev Saini"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
-            />
-          </div>
-        )}
-
-        <div>
-          <label className="mb-1.5 block text-xs font-medium text-slate-700">Work Email</label>
-          <input
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="name@company.com"
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
-          />
+          <button
+            type="button"
+            onClick={() => {
+              setMode('register');
+              setError('');
+              resetOtpState();
+            }}
+            className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              mode === 'register'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Create Account
+          </button>
         </div>
 
-        {mode === 'register' && (
-          <>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {mode === 'register' && otpStep === 'verify' ? (
+            <>
+              <div className="rounded-xl border border-[#C7E6DF] bg-[#F2FAF8] p-4">
+                <div className="flex items-start gap-3">
+                  <MailCheck className="mt-0.5 h-5 w-5 shrink-0 text-[#0F766E]" />
+                  <div className="min-w-0 text-xs text-slate-700">
+                    <p className="font-semibold text-[#0F172A]">
+                      Confirming {registerRole === 'BUILDER' ? 'Builder' : 'Partner'} email
+                    </p>
+                    <p className="mt-0.5 break-all font-mono text-[11px] font-semibold text-[#0F766E]">
+                      {otpEmail}
+                    </p>
+                    {otpExpiresAt && (
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        OTP expires at{' '}
+                        {new Date(otpExpiresAt).toLocaleTimeString('en-IN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                        . Account will not be created until verified.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {!otpDelivered && previewOtp && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
+                  <p className="font-semibold">Development preview OTP (SMTP not configured):</p>
+                  <p className="mt-1 font-mono text-base font-bold tracking-[0.25em] text-amber-950">
+                    {previewOtp}
+                  </p>
+                  <p className="mt-1 text-[11px] text-amber-800">
+                    Configure SMTP credentials in Settings → Secrets to deliver OTPs to real inboxes.
+                  </p>
+                </div>
+              )}
+
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-700">Mobile Number</label>
+                <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                  Enter 6-Digit Email OTP
+                </label>
                 <input
-                  type="tel"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="\d{6}"
+                  maxLength={6}
                   required
-                  value={mobile}
-                  onChange={(e) => setMobile(e.target.value)}
-                  placeholder="+91 98100 00000"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                  autoFocus
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-center font-mono text-xl font-bold tracking-[0.35em] text-slate-900 outline-none transition-colors focus:border-[#0F766E]"
                 />
               </div>
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-700">Partner Type</label>
-                <select
-                  value={partnerType}
-                  onChange={(e) => setPartnerType(e.target.value as 'FREELANCER' | 'CONSULTANT' | 'DEALER')}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError('');
+                    resetOtpState();
+                  }}
+                  className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900"
                 >
-                  <option value="CONSULTANT">Consultant</option>
-                  <option value="DEALER">Dealer</option>
-                  <option value="FREELANCER">Freelancer</option>
-                </select>
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>Edit details / email</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={resendCooldown > 0 || busy}
+                  onClick={handleResendOtp}
+                  className="inline-flex items-center gap-1 font-semibold text-[#0F766E] hover:underline disabled:cursor-not-allowed disabled:text-slate-400 disabled:no-underline"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>{resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend OTP'}</span>
+                </button>
               </div>
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-700">RERA Ref (optional)</label>
-                <input
-                  type="text"
-                  value={reraRef}
-                  onChange={(e) => setReraRef(e.target.value)}
-                  placeholder="RC/HARERA/GGM/..."
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
-                />
-              </div>
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-700">Referral Code (optional)</label>
-                <input
-                  type="text"
-                  value={referralCode}
-                  onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
-                  placeholder="DK-XXXXXX"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase text-slate-900 outline-none transition-colors focus:border-slate-900"
-                />
-              </div>
-            </div>
-          </>
-        )}
-
-        <div>
-          <label className="mb-1.5 block text-xs font-medium text-slate-700">
-            Password {mode !== 'login' ? '(min 8 characters)' : ''}
-          </label>
-          <input
-            type="password"
-            required
-            minLength={mode === 'login' ? 1 : 8}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Enter password"
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
-          />
-        </div>
-
-        {error && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-            {error}
-          </div>
-        )}
-
-        <button
-          type="submit"
-          disabled={busy}
-          className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#EE2A24] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#C81E19] disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          {mode === 'claim' ? (
-            <ShieldCheck className="h-4 w-4" />
-          ) : mode === 'register' ? (
-            <UserPlus className="h-4 w-4" />
+            </>
           ) : (
-            <Lock className="h-4 w-4" />
-          )}
-          <span>
-            {busy
-              ? 'Verifying...'
-              : mode === 'claim'
-              ? 'Claim & Enter Workspace'
-              : mode === 'register'
-              ? 'Create Partner Account'
-              : 'Sign In'}
-          </span>
-        </button>
-      </form>
+            <>
+              {mode === 'register' && (
+                <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRegisterRole('PARTNER');
+                      setError('');
+                    }}
+                    className={`flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-semibold transition-colors ${
+                      registerRole === 'PARTNER'
+                        ? 'bg-white text-[#0F172A] shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    <span>Partner</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRegisterRole('BUILDER');
+                      setError('');
+                    }}
+                    className={`flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-semibold transition-colors ${
+                      registerRole === 'BUILDER'
+                        ? 'bg-white text-[#0F172A] shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Building2 className="h-3.5 w-3.5" />
+                    <span>Builder</span>
+                  </button>
+                </div>
+              )}
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
-        <span>Session tokens remain in memory only.</span>
-        <a href="mailto:info@dealkarta.com" className="font-semibold text-[#0F172A] hover:text-[#EE2A24]">
-          info@dealkarta.com
-        </a>
-      </div>
+              {(mode === 'claim' || mode === 'register') && (
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                    {mode === 'register' && registerRole === 'BUILDER'
+                      ? 'Authorised Contact Name'
+                      : 'Full Name'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="e.g. Rajeev Saini"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                  {mode === 'register' ? 'Email ID (OTP will be sent here)' : 'Work Email'}
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@company.com"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                />
+              </div>
+
+              {mode === 'register' && registerRole === 'BUILDER' && (
+                <>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        Mobile Number
+                      </label>
+                      <input
+                        type="tel"
+                        required
+                        value={mobile}
+                        onChange={(e) => setMobile(e.target.value)}
+                        placeholder="+91 98100 00000"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        City
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={builderCity}
+                        onChange={(e) => setBuilderCity(e.target.value)}
+                        placeholder="e.g. Gurugram"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        Brand Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={builderBrandName}
+                        onChange={(e) => setBuilderBrandName(e.target.value)}
+                        placeholder="e.g. Aurum Estates"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        Legal Company Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={builderLegalName}
+                        onChange={(e) => setBuilderLegalName(e.target.value)}
+                        placeholder="e.g. Aurum Infra Pvt Ltd"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                      RERA / Company Registration Ref
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={builderRegRef}
+                      onChange={(e) => setBuilderRegRef(e.target.value.toUpperCase())}
+                      placeholder="e.g. HARERA/DEV/2026/001"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase text-slate-900 outline-none transition-colors focus:border-slate-900"
+                    />
+                  </div>
+                </>
+              )}
+
+              {mode === 'register' && registerRole === 'PARTNER' && (
+                <>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        Mobile Number
+                      </label>
+                      <input
+                        type="tel"
+                        required
+                        value={mobile}
+                        onChange={(e) => setMobile(e.target.value)}
+                        placeholder="+91 98100 00000"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        Partner Type
+                      </label>
+                      <select
+                        value={partnerType}
+                        onChange={(e) =>
+                          setPartnerType(e.target.value as 'FREELANCER' | 'CONSULTANT' | 'DEALER')
+                        }
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      >
+                        <option value="CONSULTANT">Consultant</option>
+                        <option value="DEALER">Dealer</option>
+                        <option value="FREELANCER">Freelancer</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        RERA Ref (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={reraRef}
+                        onChange={(e) => setReraRef(e.target.value)}
+                        placeholder="RC/HARERA/GGM/..."
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        Referral Code (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={referralCode}
+                        onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+                        placeholder="DK-XXXXXX"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        PAN Number (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={panRef}
+                        onChange={(e) => setPanRef(e.target.value.toUpperCase())}
+                        placeholder="ABCDE1234F"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                        GST Number (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={gstRef}
+                        onChange={(e) => setGstRef(e.target.value.toUpperCase())}
+                        placeholder="06ABCDE1234F1Z5"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-2 rounded-lg border border-dashed border-slate-300 bg-slate-50/70 p-3">
+                    <p className="text-[11px] font-semibold text-slate-800">
+                      Upload KYC Documents (optional at signup)
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={pendingDocType}
+                        onChange={(e) => setPendingDocType(e.target.value as KycDocType)}
+                        className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                      >
+                        {KYC_DOC_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50">
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>Add File</span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,application/pdf"
+                          className="hidden"
+                          onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!file) return;
+                            if (
+                              !['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(
+                                file.type
+                              )
+                            ) {
+                              setError('KYC document must be a JPG, PNG, WebP image or PDF.');
+                              return;
+                            }
+                            const maxBytes =
+                              file.type === 'application/pdf' ? 10 * 1024 * 1024 : 8 * 1024 * 1024;
+                            if (file.size > maxBytes) {
+                              setError(`"${file.name}" exceeds the file size limit.`);
+                              return;
+                            }
+                            setError('');
+                            setKycFiles((prev) => [
+                              ...prev.slice(0, 5),
+                              { doc_type: pendingDocType, file },
+                            ]);
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {kycFiles.length > 0 && (
+                      <ul className="space-y-1 pt-1">
+                        {kycFiles.map((item, idx) => (
+                          <li
+                            key={`${item.file.name}-${idx}`}
+                            className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px]"
+                          >
+                            <span className="inline-flex min-w-0 items-center gap-1.5 text-slate-800">
+                              <FileText className="h-3 w-3 shrink-0 text-[#0F766E]" />
+                              <span className="truncate">
+                                {KYC_DOC_OPTIONS.find((o) => o.value === item.doc_type)?.label}:{' '}
+                                {item.file.name}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setKycFiles((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="shrink-0 text-slate-400 hover:text-red-600"
+                              aria-label="Remove KYC file"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </>
+              )}
+
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                  Password {mode !== 'login' ? '(min 8 characters)' : ''}
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={mode === 'login' ? 1 : 8}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                />
+              </div>
+            </>
+          )}
+
+          {notice && (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+              {notice}
+            </div>
+          )}
+
+          {error && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {error}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={busy || (mode === 'register' && otpStep === 'verify' && otpCode.length !== 6)}
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#EE2A24] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#C81E19] disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {mode === 'claim' ? (
+              <ShieldCheck className="h-4 w-4" />
+            ) : mode === 'register' ? (
+              otpStep === 'verify' ? (
+                <MailCheck className="h-4 w-4" />
+              ) : (
+                <UserPlus className="h-4 w-4" />
+              )
+            ) : (
+              <Lock className="h-4 w-4" />
+            )}
+            <span>
+              {busy
+                ? mode === 'register' && otpStep === 'form'
+                  ? 'Sending OTP...'
+                  : 'Verifying...'
+                : mode === 'claim'
+                ? 'Claim & Enter Workspace'
+                : mode === 'register'
+                ? otpStep === 'verify'
+                  ? 'Verify OTP & Activate Account'
+                  : `Send Email OTP (${registerRole === 'BUILDER' ? 'Builder' : 'Partner'})`
+                : 'Sign In'}
+            </span>
+          </button>
+        </form>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+          <span>Session tokens remain in memory only.</span>
+          <a
+            href="mailto:info@dealkarta.com"
+            className="font-semibold text-[#0F172A] hover:text-[#EE2A24]"
+          >
+            info@dealkarta.com
+          </a>
+        </div>
       </div>
     </div>
   );

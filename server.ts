@@ -9,7 +9,15 @@ async function startServer() {
   const mode = await initStore();
   const app = express();
 
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+  app.use('/api/uploads/project-asset', express.json({ limit: '15mb' }));
+  app.use('/api/uploads/kyc-doc', express.json({ limit: '15mb' }));
   app.use(express.json({ limit: '1mb' }));
   app.use(sanitizeBodyMiddleware);
 
@@ -22,7 +30,26 @@ async function startServer() {
   if (env.nodeEnv !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      plugins: [
+        {
+          name: 'disable-dev-hmr-websocket',
+          enforce: 'post',
+          transform(code, id) {
+            if (id.includes('/vite/dist/client/client.mjs')) {
+              return code.replace(
+                'transport.connect(createHMRHandler(handleMessage));',
+                '/* HMR WebSocket disabled in middleware mode */'
+              );
+            }
+          },
+        },
+      ],
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

@@ -28,6 +28,7 @@ export interface DbState {
   duplicate_cases: Record<string, any>[];
   site_visits: Record<string, any>[];
   bookings: Record<string, any>[];
+  booking_consent_requests: Record<string, any>[];
   booking_milestones: Record<string, any>[];
   commission_records: Record<string, any>[];
   builder_commission_statements: Record<string, any>[];
@@ -40,6 +41,9 @@ export interface DbState {
   notifications: Record<string, any>[];
   audit_logs: Record<string, any>[];
   platform_settings: Record<string, any>[];
+  registration_otps: Record<string, any>[];
+  builder_managers: Record<string, any>[];
+  project_change_requests: Record<string, any>[];
 }
 
 const daysAgo = (d: number) => new Date(Date.now() - d * 86_400_000).toISOString();
@@ -275,7 +279,7 @@ export function buildSeedState(): DbState {
       rera_ref: 'P52100054822',
       cover_image_url: '/src/assets/images/project_pune_villas_1798364280369.jpg',
       summary: '38 gated courtyard villas with teak louver facades, private plunge pools, and central botanical spine.',
-      status: 'ACTIVE',
+      status: 'PENDING_APPROVAL',
       created_at: daysAgo(60),
     },
     {
@@ -341,10 +345,10 @@ export function buildSeedState(): DbState {
     { _id: 'tu-ax-1', unit_id: 'tu-ax-1', project_id: 'prj-veritas-axis', phase: 'Phase 1', tower: 'Tower 1', unit_no: 'T1-502', selling_price: '16500000.00', area_sqft: '1,350 sq ft', status: 'AVAILABLE', created_by: uBuilder2, created_at: daysAgo(18), updated_at: daysAgo(3) },
     { _id: 'tu-ax-2', unit_id: 'tu-ax-2', project_id: 'prj-veritas-axis', phase: 'Phase 1', tower: 'Tower 2', unit_no: 'T2-804', selling_price: '28000000.00', area_sqft: '2,200 sq ft', status: 'BOOKED', created_by: uBuilder2, created_at: daysAgo(14), updated_at: daysAgo(4) },
     { _id: 'tu-ax-3', unit_id: 'tu-ax-3', project_id: 'prj-veritas-axis', phase: 'Phase 1', tower: 'Tower 2', unit_no: 'T2-601', selling_price: '24500000.00', area_sqft: '1,950 sq ft', status: 'SOLD', created_by: uBuilder2, created_at: daysAgo(30), updated_at: daysAgo(12) },
-    // Sahyadri Courtyard Villas (Low-Rise)
+    // Sahyadri Courtyard Villas (Low-Rise — builder pending approval, so all units remain AVAILABLE until approved)
     { _id: 'tu-sah-1', unit_id: 'tu-sah-1', project_id: 'prj-sahyadri-grove', phase: 'Phase 1', tower: 'Cluster A', unit_no: 'V-08', selling_price: '39500000.00', area_sqft: '3,400 sq ft', status: 'AVAILABLE', created_by: uOps1, created_at: daysAgo(25), updated_at: daysAgo(3) },
-    { _id: 'tu-sah-2', unit_id: 'tu-sah-2', project_id: 'prj-sahyadri-grove', phase: 'Phase 1', tower: 'Cluster B', unit_no: 'V-14', selling_price: '42000000.00', area_sqft: '3,400 sq ft', status: 'BOOKED', created_by: uOps1, created_at: daysAgo(18), updated_at: daysAgo(2) },
-    { _id: 'tu-sah-3', unit_id: 'tu-sah-3', project_id: 'prj-sahyadri-grove', phase: 'Phase 2', tower: 'Cluster C', unit_no: 'V-22', selling_price: '45500000.00', area_sqft: '3,620 sq ft', status: 'SOLD', created_by: uOps1, created_at: daysAgo(40), updated_at: daysAgo(14) },
+    { _id: 'tu-sah-2', unit_id: 'tu-sah-2', project_id: 'prj-sahyadri-grove', phase: 'Phase 1', tower: 'Cluster B', unit_no: 'V-14', selling_price: '42000000.00', area_sqft: '3,400 sq ft', status: 'AVAILABLE', created_by: uOps1, created_at: daysAgo(18), updated_at: daysAgo(2) },
+    { _id: 'tu-sah-3', unit_id: 'tu-sah-3', project_id: 'prj-sahyadri-grove', phase: 'Phase 2', tower: 'Cluster C', unit_no: 'V-22', selling_price: '45500000.00', area_sqft: '3,620 sq ft', status: 'AVAILABLE', created_by: uOps1, created_at: daysAgo(40), updated_at: daysAgo(14) },
   ];
 
   const project_documents = [
@@ -358,7 +362,7 @@ export function buildSeedState(): DbState {
   const project_media = [
     { _id: id(), media_id: id(), project_id: 'prj-aurum-crest', media_type: 'PHOTO', title: 'Tower Elevation Daylight', storage_key: '/src/assets/images/project_gurugram_residences_1798364281560.jpg', approval_status: 'APPROVED', valid_until: '2028-01-01' },
     { _id: id(), media_id: id(), project_id: 'prj-veritas-axis', media_type: 'PHOTO', title: 'Commercial Courtyard Plaza', storage_key: '/src/assets/images/project_noida_commercial_1798364280915.jpg', approval_status: 'APPROVED', valid_until: '2028-01-01' },
-    { _id: id(), media_id: id(), project_id: 'prj-sahyadri-grove', media_type: 'PHOTO', title: 'Courtyard Villa Spine', storage_key: '/src/assets/images/project_pune_villas_1798364280369.jpg', approval_status: 'APPROVED', valid_until: '2028-01-01' },
+    { _id: id(), media_id: id(), project_id: 'prj-sahyadri-grove', media_type: 'PHOTO', title: 'Courtyard Villa Spine', storage_key: '/src/assets/images/project_pune_villas_1798364280369.jpg', approval_status: 'PENDING', valid_until: '2028-01-01' },
     { _id: id(), media_id: id(), project_id: 'prj-veritas-canopy', media_type: 'PHOTO', title: 'Parkview Tower Facade', storage_key: '/src/assets/images/project_bengaluru_parkview_1798364282604.jpg', approval_status: 'APPROVED', valid_until: '2028-01-01' },
   ];
 
@@ -660,6 +664,7 @@ export function buildSeedState(): DbState {
     duplicate_cases,
     site_visits,
     bookings,
+    booking_consent_requests: [],
     booking_milestones,
     commission_records,
     builder_commission_statements,
@@ -672,5 +677,8 @@ export function buildSeedState(): DbState {
     notifications,
     audit_logs,
     platform_settings,
+    registration_otps: [],
+    builder_managers: [],
+    project_change_requests: [],
   };
 }
