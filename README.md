@@ -10,8 +10,7 @@ Built from the DealKarta™ BRD v1.0 (18 December 2026) using **MongoDB (Mongoos
 
 DealKarta enforces every core BRD invariant across one shared backend and database model:
 
-- **MongoDB / Mongoose Schemas (`server/models/schemas.ts`)** — All 31 logical entities translated into Mongoose models with UUID string IDs (`_id`), `Decimal128` monetary fields, compound unique indexes, and time-series snapshot indexing.
-- **Dual-Mode Persistence (`server/db/store.ts`)** — Connects directly to MongoDB/Atlas when `MONGODB_URI` is provided. When `MONGODB_URI` is omitted (for example in local previews without a running `mongod`), it falls back automatically to an atomic server-side JSON store (`server/data/dealkarta_db.json`) enforcing the exact same unique constraints, append-only histories, and decimal calculations.
+- **Multi-Mode Persistence (`server/db/store.ts` & `src/db/`)** — Uses **PostgreSQL + Drizzle ORM** (`dk_records` JSONB store + `users` table for Firebase Google Sign-In) when `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, and `SQL_DB_NAME` are set. Falls back to **MongoDB / Mongoose** when `MONGODB_URI` is provided, or to an atomic local JSON store (`server/data/dealkarta_db.json`) when running locally without a database server.
 - **Exact Decimal Arithmetic (`server/utils/money.ts`)** — Uses `BigInt`-scaled fixed-point arithmetic (4 decimal places) for commissions, taxes, shares, and rounding; floating-point math is never used for money.
 - **Immutable Commercial Snapshots** — Every `mandate_version` becomes immutable once activated. Commercial changes always create a new version (`version_no + 1`). Every `lead` stores `mandate_version_id`, `route`, rates, basis, trigger, and `protection_expires_at` at submission time. Historical commissions are always calculated from the lead's locked snapshot, never the latest mandate.
 - **Separated Financial Ledger** — `commission_records` (entitlement), `builder_commission_statements` (builder confirmation), `builder_receipts` (cash received), `partner_payables` (liability & TDS), `payout_batches` + `payout_transactions` (partial payouts & retries), and `commission_adjustments` (append-only reversals/deductions) are strictly separate entities.
@@ -33,38 +32,99 @@ DealKarta enforces every core BRD invariant across one shared backend and databa
 
 ---
 
-## Quick Start
+## Local Setup (Step-by-Step)
 
-### 1. Install Dependencies
+### Prerequisites
+- **Node.js 20+** (recommended: Node 22 LTS)
+- **npm** (comes with Node.js)
+- **Git**
+
+### 1. Clone the Repository & Install Dependencies
 ```bash
+git clone <YOUR_GITHUB_REPO_URL>
+cd <REPO_FOLDER_NAME>
 npm install
 ```
 
-### 2. Configure Environment
-Copy `.env.example` to `.env` and populate values as needed:
+### 2. Create Your `.env` File
+Copy the template file:
+```bash
+# macOS / Linux
+cp .env.example .env
+
+# Windows (PowerShell)
+Copy-Item .env.example .env
+```
+
+Now pick **one** database mode inside `.env`:
+
+#### Option A: Quick Local Mode (No Database Server Needed)
+Leave `SQL_*` and `MONGODB_URI` blank. The app runs immediately using `server/data/dealkarta_db.json`.
 ```env
-MONGODB_URI=mongodb://127.0.0.1:27017/dealkarta
-SESSION_SECRET=replace-with-long-random-secret
+SESSION_SECRET=replace-with-a-long-random-secret
 ADMIN_BOOTSTRAP_PASSCODE=
 ```
 
-### 3. Seed Sample Domain Data (Optional for External MongoDB)
+#### Option B: Local / Hosted PostgreSQL (Recommended — Drizzle ORM)
+Set the structured PostgreSQL variables:
+```env
+SQL_HOST=127.0.0.1
+SQL_DB_NAME=dealkarta
+SQL_USER=your_pg_user
+SQL_PASSWORD=your_pg_password
+SQL_ADMIN_USER=your_pg_admin_user
+SQL_ADMIN_PASSWORD=your_pg_admin_password
+SESSION_SECRET=replace-with-a-long-random-secret
+```
+Then push the Drizzle schema to create the `users` and `dk_records` tables:
+```bash
+npx drizzle-kit push --config=src/db/drizzle.config.ts
+```
+
+#### Option C: MongoDB / MongoDB Atlas
+```env
+MONGODB_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/dealkarta?retryWrites=true&w=majority
+SESSION_SECRET=replace-with-a-long-random-secret
+```
+*(Optional)* Seed sample domain data into MongoDB:
 ```bash
 npm run seed
 ```
-Seeds RERA-verified developer projects (Gurugram, Noida, Pune, Bengaluru), builder agreements, versioned commission mandates, partner/agency profiles, customers, consents, leads, duplicate cases, site visits, bookings, milestones, commission records, receipts, payables, payout batches, support tickets, and audit logs.
 
-### 4. Run Development Server
+#### Optional: Email (SMTP) for Real OTP & Consent Emails
+```env
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_SECURE=false
+SMTP_USER=your_smtp_user
+SMTP_PASS=your_smtp_password
+SMTP_FROM="DealKarta <info@dealkarta.com>"
+```
+When omitted, OTPs and consent requests still work in preview mode without sending emails.
+
+### 3. Run the Development Server
 ```bash
 npm run dev
 ```
-Runs Express + Vite middleware on `http://localhost:3000`.
+Open **`http://localhost:3000`** in your browser.
 
-### 5. Build & Run Production
+### 4. Type Check, Build & Run Production Locally
 ```bash
+# Run TypeScript type check
+npm run lint
+
+# Build frontend + bundle Express server
 npm run build
+
+# Start production server on http://localhost:3000
 npm start
 ```
+
+### 5. Useful Notes for Local Development
+- **Google Sign-In (Firebase Auth):** Uses `firebase-applet-config.json` in the project root. Add `localhost` to **Firebase Console → Authentication → Settings → Authorized domains** if it is not already listed.
+- **Port 3000 Already in Use:** Stop any previous server process or set `PORT=3001` in `.env`.
+- **Database Reset / Re-seed:** `npm run seed` seeds fresh sample records (RERA-verified projects, builder agreements, mandates, partners, leads, bookings, commission records, payouts, and audit logs).
+- **Never commit `.env` or real secrets** to GitHub.
 
 ---
 
