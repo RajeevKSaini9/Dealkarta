@@ -122,7 +122,11 @@ export function ErdExplorerView({ erd }: ErdExplorerViewProps) {
           <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 text-xs text-slate-500">
             <span>Interactive core diagram — select any node to inspect fields &amp; relationships</span>
             <span className="font-mono tabular-nums">
-              {erd.db_mode === 'mongodb' ? 'Mongoose / MongoDB' : 'Mongoose Schema + Local Store'}
+              {erd.db_mode === 'postgresql'
+                ? 'PostgreSQL / Drizzle ORM'
+                : erd.db_mode === 'mongodb'
+                ? 'Mongoose / MongoDB'
+                : 'Local Schema Store'}
             </span>
           </div>
           <svg

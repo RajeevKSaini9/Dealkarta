@@ -1,7 +1,7 @@
 import path from 'node:path';
 import express from 'express';
 import { env } from './server/config/env.js';
-import { initStore } from './server/db/store.js';
+import { ensureStoreReady, initStore } from './server/db/store.js';
 import { apiRouter } from './server/routes/api.js';
 import { sanitizeBodyMiddleware } from './server/utils/security.js';
 
@@ -23,6 +23,16 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'DealKarta', db_mode: mode });
+  });
+
+  app.use('/api', async (_req, res, next) => {
+    try {
+      await ensureStoreReady();
+      next();
+    } catch (error) {
+      console.error('[DealKarta] Database initialization error:', error);
+      res.status(503).json({ error: 'Database temporarily unavailable. Please try again.' });
+    }
   });
 
   app.use('/api', apiRouter);

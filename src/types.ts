@@ -101,7 +101,7 @@ export interface AuthUser {
 }
 
 export interface AuthStatus {
-  db_mode: 'mongodb' | 'local-json';
+  db_mode: 'postgresql' | 'mongodb' | 'local-json';
   admin_env_configured: boolean;
   admin_claimed: boolean;
   bootstrap_available: boolean;
@@ -726,7 +726,7 @@ export interface ProjectDetailResponse {
 }
 
 export interface OverviewData {
-  db_mode: 'mongodb' | 'local-json';
+  db_mode: 'postgresql' | 'mongodb' | 'local-json';
   authenticated: boolean;
   rates_hidden: boolean;
   show_live_ledger: boolean;

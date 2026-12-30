@@ -17,6 +17,8 @@ import {
   type PolicyEntry,
 } from '../db/seedData.js';
 import { appendDoc, getDb, getPersistenceMode, removeDoc, saveCollections, updateDoc } from '../db/store.js';
+import { getOrCreateFirebaseUser } from '../../src/db/users.ts';
+import { requireFirebaseAuth, type FirebaseAuthRequest } from '../../src/middleware/auth.ts';
 import {
   addDec,
   calculateCommissionSnapshot,
@@ -1113,6 +1115,99 @@ apiRouter.post('/auth/login', async (req, res) => {
   } catch (err) {
     if (handleZodError(err, res)) return;
     res.status(500).json({ error: 'Sign in failed.' });
+  }
+});
+
+apiRouter.post('/auth/firebase', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+  try {
+    const fbUser = req.firebaseUser!;
+    const emailRaw = String(fbUser.email || '').trim();
+    if (!emailRaw) {
+      res.status(400).json({ error: 'Google account did not provide an email address.' });
+      return;
+    }
+    const email = normalizeEmail(emailRaw);
+    const displayName = String(fbUser.name || email.split('@')[0] || 'DealKarta Partner').trim();
+
+    // Link/sync authenticated Firebase user atomically into PostgreSQL users table
+    if (getPersistenceMode() === 'postgresql') {
+      await getOrCreateFirebaseUser(fbUser.uid, email, displayName);
+    }
+
+    const db = getDb();
+    let user = db.users.find((u) => u.email === email);
+
+    if (user) {
+      if (user.status !== 'ACTIVE') {
+        res.status(403).json({ error: 'Account is currently inactive or suspended.' });
+        return;
+      }
+      if (!user.firebase_uid) {
+        user = (await updateDoc(
+          'users',
+          (u) => u.user_id === user!.user_id,
+          (u) => ({ ...u, firebase_uid: fbUser.uid, email_verified: true })
+        ))!;
+      }
+    } else {
+      const nowIso = new Date().toISOString();
+      const userId = crypto.randomUUID();
+      const partnerId = crypto.randomUUID();
+      const ownReferralCode = generateUniqueReferralCode();
+
+      user = await appendDoc('users', {
+        _id: userId,
+        user_id: userId,
+        firebase_uid: fbUser.uid,
+        email,
+        mobile: null,
+        full_name: displayName,
+        password_hash: null,
+        permissions: [],
+        status: 'ACTIVE',
+        email_verified: true,
+        created_at: nowIso,
+      });
+
+      await appendDoc('user_roles', {
+        _id: crypto.randomUUID(),
+        user_role_id: crypto.randomUUID(),
+        user_id: userId,
+        role_id: 'role-partner',
+        role_code: 'PARTNER',
+        scope_type: 'PARTNER',
+        scope_id: partnerId,
+      });
+
+      await appendDoc('partner_profiles', {
+        _id: partnerId,
+        partner_id: partnerId,
+        user_id: userId,
+        partner_type: 'CONSULTANT',
+        display_name: displayName,
+        kyc_status: 'PENDING',
+        pan_ref: null,
+        gst_ref: null,
+        rera_ref: null,
+        referral_code: ownReferralCode,
+        referred_by_partner_id: null,
+        kyc_documents: [],
+        created_at: nowIso,
+      });
+
+      await writeAudit(userId, 'partner_profiles', partnerId, 'PARTNER_REGISTERED_GOOGLE', null, {
+        email,
+        display_name: displayName,
+      });
+    }
+
+    await ensureLegacyAdminPromoted(user.user_id);
+    const roles = getUserRoles(user.user_id);
+    const token = signSessionToken(user.user_id, user.email, roles);
+    res.json({ token, user: sanitizeUser(user) });
+  } catch (err) {
+    console.error('[DealKarta] Firebase auth exchange failed:', err);
+    res.status(500).json({ error: 'Google sign-in failed. Please try again.' });
   }
 });
 
