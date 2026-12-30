@@ -13,6 +13,7 @@ import {
   Percent,
   ReceiptIndianRupee,
   ShieldCheck,
+  Sparkles,
   UserCircle2,
   Wallet,
   X,
@@ -37,12 +38,21 @@ import { PartnerMySalesView } from './components/PartnerMySalesView';
 import { SignUpGuideView } from './components/SignUpGuideView';
 import { PolicyModal } from './components/PolicyModal';
 import { ProjectsView } from './components/ProjectsView';
+import { NewProjectApprovedModal } from './components/NewProjectApprovedModal';
+import {
+  CTA_TARGET_TAB_MAP,
+  PartnerOfferBanner,
+  PartnerOfferModal,
+} from './components/PartnerOfferUI';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { apiFetch, isMasterUser, setAuthToken } from './lib/api';
 import type {
   AuthStatus,
   AuthUser,
   CommissionReleaseAlert,
+  NewProjectAlert,
+  PartnerOffer,
+  PartnerOfferCtaTarget,
   ErdResponse,
   OverviewData,
   PolicyEntry,
@@ -112,6 +122,23 @@ export default function App() {
   const [activePolicySlug, setActivePolicySlug] = useState<string | null>(null);
   const [commissionAlerts, setCommissionAlerts] = useState<CommissionReleaseAlert[]>([]);
   const [dismissingAlertId, setDismissingAlertId] = useState<string | null>(null);
+  const [newProjectAlerts, setNewProjectAlerts] = useState<NewProjectAlert[]>([]);
+  const [dismissingProjectAlertId, setDismissingProjectAlertId] = useState<string | null>(null);
+  const [bannerOffers, setBannerOffers] = useState<PartnerOffer[]>([]);
+  const [popupOffers, setPopupOffers] = useState<PartnerOffer[]>([]);
+  const [hiddenBannerIds, setHiddenBannerIds] = useState<string[]>([]);
+  const [dismissingOfferId, setDismissingOfferId] = useState<string | null>(null);
+  const [publicBannerOffers, setPublicBannerOffers] = useState<PartnerOffer[]>([]);
+  const [publicPopupOffers, setPublicPopupOffers] = useState<PartnerOffer[]>([]);
+  const [seenPublicOfferIds, setSeenPublicOfferIds] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('dealkarta_seen_home_offers');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.map((id) => String(id)) : [];
+    } catch {
+      return [];
+    }
+  });
   const [consentToken, setConsentToken] = useState<string | null>(() => {
     try {
       const param = new URLSearchParams(window.location.search).get('consent');
@@ -161,24 +188,89 @@ export default function App() {
     }
   }
 
+  async function refreshNewProjectAlerts(targetUser?: AuthUser | null) {
+    const activeUser = targetUser === undefined ? user : targetUser;
+    if (!activeUser) {
+      setNewProjectAlerts([]);
+      return;
+    }
+    const staff =
+      isMasterUser(activeUser) ||
+      activeUser.roles.some((r) => r === 'ADMIN' || r === 'OPS' || r === 'FINANCE') ||
+      (activeUser.permissions?.length || 0) > 0;
+    const partnerOnly =
+      !staff &&
+      !activeUser.roles.includes('BUILDER') &&
+      (activeUser.roles.includes('PARTNER') || activeUser.roles.includes('AGENCY_OWNER'));
+    if (!partnerOnly) {
+      setNewProjectAlerts([]);
+      return;
+    }
+    try {
+      const res = await apiFetch<{ alerts: NewProjectAlert[] }>('/api/partners/new-project-alerts');
+      setNewProjectAlerts(res.alerts || []);
+    } catch {
+      // ignore alert fetch errors
+    }
+  }
+
+  async function refreshPartnerOffers(targetUser?: AuthUser | null) {
+    const activeUser = targetUser === undefined ? user : targetUser;
+    if (!activeUser) {
+      setBannerOffers([]);
+      setPopupOffers([]);
+      return;
+    }
+    const staff =
+      isMasterUser(activeUser) ||
+      activeUser.roles.some((r) => r === 'ADMIN' || r === 'OPS' || r === 'FINANCE') ||
+      (activeUser.permissions?.length || 0) > 0;
+    const partnerOnly =
+      !staff &&
+      !activeUser.roles.includes('BUILDER') &&
+      (activeUser.roles.includes('PARTNER') || activeUser.roles.includes('AGENCY_OWNER'));
+    if (!partnerOnly) {
+      setBannerOffers([]);
+      setPopupOffers([]);
+      return;
+    }
+    try {
+      const res = await apiFetch<{ banner_offers: PartnerOffer[]; popup_offers: PartnerOffer[] }>(
+        '/api/partners/offers'
+      );
+      setBannerOffers(res.banner_offers || []);
+      setPopupOffers(res.popup_offers || []);
+    } catch {
+      // ignore offer fetch errors
+    }
+  }
+
   async function refreshCore() {
     try {
-      const [statusRes, ovRes, erdRes, polRes] = await Promise.all([
+      const [statusRes, ovRes, erdRes, polRes, pubOffersRes] = await Promise.all([
         apiFetch<AuthStatus>('/api/auth/status'),
         apiFetch<OverviewData>('/api/overview'),
         apiFetch<ErdResponse>('/api/erd'),
         apiFetch<{ policies: PolicyEntry[] }>('/api/policies').catch(() => ({ policies: [] })),
+        apiFetch<{ banner_offers: PartnerOffer[]; popup_offers: PartnerOffer[] }>('/api/public/offers').catch(() => ({
+          banner_offers: [],
+          popup_offers: [],
+        })),
       ]);
       setAuthStatus(statusRes);
       setOverview(ovRes);
       setErd(erdRes);
       setPolicies(polRes.policies);
+      setPublicBannerOffers(pubOffersRes.banner_offers || []);
+      setPublicPopupOffers(pubOffersRes.popup_offers || []);
       setLoadError('');
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to connect to DealKarta API.');
     }
     if (isPartnerOnly) {
       refreshCommissionAlerts();
+      refreshNewProjectAlerts();
+      refreshPartnerOffers();
     }
   }
 
@@ -190,7 +282,22 @@ export default function App() {
     if (isPartnerOnly && activeTab === 'overview') {
       refreshCommissionAlerts(user);
     }
+    if (isPartnerOnly && (activeTab === 'overview' || activeTab === 'projects')) {
+      refreshNewProjectAlerts(user);
+      refreshPartnerOffers(user);
+    }
   }, [user?.user_id, activeTab, isPartnerOnly]);
+
+  useEffect(() => {
+    if (!isPartnerOnly || !user) return;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshNewProjectAlerts(user);
+        refreshPartnerOffers(user);
+      }
+    }, 30_000);
+    return () => window.clearInterval(interval);
+  }, [user?.user_id, isPartnerOnly]);
 
   async function handleDismissAlert(bookingId: string, goToAccount = false) {
     setDismissingAlertId(bookingId);
@@ -205,6 +312,66 @@ export default function App() {
       setDismissingAlertId(null);
       if (goToAccount) {
         handleNavigate('mysale');
+      }
+    }
+  }
+
+  async function handleDismissProjectAlert(projectId: string, goToProject = false) {
+    setDismissingProjectAlertId(projectId);
+    try {
+      await apiFetch(`/api/partners/new-project-alerts/${projectId}/dismiss`, {
+        method: 'POST',
+      });
+    } catch {
+      // remove locally even if already dismissed
+    } finally {
+      setNewProjectAlerts((prev) => prev.filter((a) => a.project_id !== projectId));
+      setDismissingProjectAlertId(null);
+      if (goToProject) {
+        setInitialProjectId(projectId);
+        setActiveTab('projects');
+        setMobileMenuOpen(false);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    }
+  }
+
+  function handleOfferNavigate(target: PartnerOfferCtaTarget) {
+    if (target === 'NONE') return;
+    if (!user && (target === 'MYSALE' || target === 'ACCOUNT')) {
+      setAuthModalOpen(true);
+      return;
+    }
+    const tab = CTA_TARGET_TAB_MAP[target];
+    if (tab) handleNavigate(tab);
+  }
+
+  function handleDismissPublicOffer(offerId: string, navigateTarget?: PartnerOfferCtaTarget) {
+    setSeenPublicOfferIds((prev) => {
+      const next = Array.from(new Set([...prev, offerId]));
+      try {
+        window.localStorage.setItem('dealkarta_seen_home_offers', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+    if (navigateTarget && navigateTarget !== 'NONE') {
+      handleOfferNavigate(navigateTarget);
+    }
+  }
+
+  async function handleDismissOffer(offerId: string, navigateTarget?: PartnerOfferCtaTarget) {
+    setDismissingOfferId(offerId);
+    try {
+      await apiFetch(`/api/partners/offers/${offerId}/dismiss`, { method: 'POST' });
+    } catch {
+      // dismiss locally even if already seen
+    } finally {
+      setPopupOffers((prev) => prev.filter((o) => o.offer_id !== offerId));
+      setDismissingOfferId(null);
+      if (navigateTarget && navigateTarget !== 'NONE') {
+        handleOfferNavigate(navigateTarget);
       }
     }
   }
@@ -281,12 +448,18 @@ export default function App() {
     }
     refreshCore();
     refreshCommissionAlerts(nextUser);
+    refreshNewProjectAlerts(nextUser);
+    refreshPartnerOffers(nextUser);
   }
 
   function handleLogout() {
     setAuthToken(null);
     setUser(null);
     setCommissionAlerts([]);
+    setNewProjectAlerts([]);
+    setBannerOffers([]);
+    setPopupOffers([]);
+    setHiddenBannerIds([]);
     setMobileMenuOpen(false);
     if (activeTab === 'builder' || activeTab === 'dashboard' || activeTab === 'account' || activeTab === 'mysale' || activeTab === 'guide' || activeTab === 'builder-guide') {
       setActiveTab('overview');
@@ -818,6 +991,22 @@ export default function App() {
               </span>
             </button>
           )}
+
+          {isPartnerOnly && newProjectAlerts.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setInitialProjectId(newProjectAlerts[0].project_id);
+                handleNavigate('projects');
+              }}
+              className="flex w-full items-center gap-2 rounded-xl border border-red-200 bg-[#FFF1F0] px-3 py-2.5 text-left text-xs font-bold text-[#EE2A24] hover:bg-red-100"
+            >
+              <Sparkles className="h-4 w-4 shrink-0" />
+              <span>
+                {newProjectAlerts.length} New Project Launch{newProjectAlerts.length === 1 ? '' : 'es'}
+              </span>
+            </button>
+          )}
         </nav>
 
         <div className="space-y-2 border-t border-slate-200 p-4">
@@ -883,6 +1072,21 @@ export default function App() {
                 </span>
               </div>
             </header>
+
+            {isPartnerOnly && (() => {
+              const visibleBannerOffers = bannerOffers.filter(
+                (o) => !hiddenBannerIds.includes(o.offer_id)
+              );
+              return visibleBannerOffers.length > 0 ? (
+                <PartnerOfferBanner
+                  offers={visibleBannerOffers}
+                  onNavigateTarget={handleOfferNavigate}
+                  onHideForSession={(id) =>
+                    setHiddenBannerIds((prev) => (prev.includes(id) ? prev : [...prev, id]))
+                  }
+                />
+              ) : null;
+            })()}
 
             {mainContent}
             {footerContent}
@@ -959,6 +1163,21 @@ export default function App() {
             )}
           </header>
 
+          {!user && activeTab === 'overview' && (() => {
+            const visiblePublicBanners = publicBannerOffers.filter(
+              (o) => !hiddenBannerIds.includes(o.offer_id)
+            );
+            return visiblePublicBanners.length > 0 ? (
+              <PartnerOfferBanner
+                offers={visiblePublicBanners}
+                onNavigateTarget={handleOfferNavigate}
+                onHideForSession={(id) =>
+                  setHiddenBannerIds((prev) => (prev.includes(id) ? prev : [...prev, id]))
+                }
+              />
+            ) : null;
+          })()}
+
           {mainContent}
           {footerContent}
         </>
@@ -973,6 +1192,48 @@ export default function App() {
           onViewBookings={(id) => handleDismissAlert(id, true)}
         />
       )}
+
+      {/* Newly Approved Project Launch Pop-Up in Partner Portal */}
+      {isPartnerOnly &&
+        newProjectAlerts.length > 0 &&
+        !(activeTab === 'overview' && commissionAlerts.length > 0) && (
+          <NewProjectApprovedModal
+            alerts={newProjectAlerts}
+            busyId={dismissingProjectAlertId}
+            onDismiss={(id) => handleDismissProjectAlert(id, false)}
+            onExploreProject={(id) => handleDismissProjectAlert(id, true)}
+          />
+        )}
+
+      {/* Custom Partner Scheme / Offer Pop-Up (non-overlapping priority) */}
+      {isPartnerOnly &&
+        popupOffers.length > 0 &&
+        newProjectAlerts.length === 0 &&
+        !(activeTab === 'overview' && commissionAlerts.length > 0) && (
+          <PartnerOfferModal
+            offers={popupOffers}
+            busyId={dismissingOfferId}
+            onDismiss={handleDismissOffer}
+          />
+        )}
+
+      {/* Custom Home Page Offer Pop-Up for visitors */}
+      {!user &&
+        activeTab === 'overview' &&
+        !authModalOpen &&
+        !activePolicySlug &&
+        (() => {
+          const unseenHomePopups = publicPopupOffers.filter(
+            (o) => !seenPublicOfferIds.includes(o.offer_id)
+          );
+          return unseenHomePopups.length > 0 ? (
+            <PartnerOfferModal
+              offers={unseenHomePopups}
+              busyId={null}
+              onDismiss={handleDismissPublicOffer}
+            />
+          ) : null;
+        })()}
 
       {activePolicySlug && (() => {
         const activePolicy = policies.find((p) => p.slug === activePolicySlug);

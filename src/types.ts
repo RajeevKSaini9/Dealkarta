@@ -313,6 +313,9 @@ export interface ProjectCard {
   status: string;
   approval_note?: string;
   approval_checklist?: ApprovalChecklist | null;
+  is_new_project?: boolean;
+  new_project_since?: string | null;
+  new_project_until?: string | null;
   rates_hidden?: boolean;
   pending_change_request?: ProjectChangeRequestSummary | null;
   latest_inventory: InventorySnapshot | null;
@@ -540,6 +543,51 @@ export interface CommissionReleaseAlert {
   applied_tier_name: string | null;
   applied_partner_share_pct: string;
   reached_at: string;
+}
+
+export interface NewProjectAlert {
+  project_id: string;
+  project_name: string;
+  builder_name: string;
+  city: string;
+  address: string;
+  category: 'RESIDENTIAL' | 'COMMERCIAL' | 'PLOTS' | 'VILLAS';
+  build_type: string;
+  rera_ref: string;
+  cover_image_url: string;
+  summary: string;
+  price_per_sqyd: string | null;
+  freelancer_rate_per_sqyd: string | null;
+  available_units: number;
+  commission_rate_type: string | null;
+  commission_rate_value: string | null;
+  commission_basis: string | null;
+  partner_share_pct: string | null;
+  protection_days: number | null;
+  approved_at: string;
+}
+
+export type PartnerOfferTheme = 'GOLD' | 'RED' | 'TEAL' | 'NAVY';
+export type PartnerOfferDisplayMode = 'BANNER' | 'POPUP' | 'BOTH';
+export type PartnerOfferAudience = 'PARTNER_PORTAL' | 'HOME_PAGE' | 'BOTH';
+export type PartnerOfferCtaTarget = 'NONE' | 'PROJECTS' | 'COMMISSION' | 'MYSALE' | 'LEADERBOARD' | 'ACCOUNT';
+
+export interface PartnerOffer {
+  offer_id: string;
+  badge_label: string;
+  title: string;
+  message: string;
+  highlight_value: string;
+  theme: PartnerOfferTheme;
+  display_mode: PartnerOfferDisplayMode;
+  audience?: PartnerOfferAudience;
+  cta_label: string;
+  cta_target: PartnerOfferCtaTarget;
+  valid_until: string | null;
+  is_active: boolean;
+  created_by?: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface PublicBookingConsent {

@@ -444,6 +444,19 @@ function hydrateProjectCard(project: Record<string, any>, includeRates = true) {
   const resolvedMrp = project.mrp_per_sqyd ?? project.price_per_sqyd ?? null;
   const resolvedFreelancerRate = project.freelancer_rate_per_sqyd ?? null;
 
+  // Keep a "New Project" banner pop-up badge active for at least one full month (31 days) after approval/launch.
+  const NEW_PROJECT_BANNER_DAYS = 31;
+  const launchedAtRaw = project.announced_at || project.approved_at || project.created_at || null;
+  const launchedMs = launchedAtRaw ? new Date(launchedAtRaw).getTime() : NaN;
+  const newProjectUntilMs = Number.isFinite(launchedMs)
+    ? launchedMs + NEW_PROJECT_BANNER_DAYS * 86_400_000
+    : NaN;
+  const isNewProject =
+    project.status === 'ACTIVE' &&
+    Number.isFinite(launchedMs) &&
+    Number.isFinite(newProjectUntilMs) &&
+    Date.now() <= newProjectUntilMs;
+
   return {
     ...project,
     build_type: resolvedBuildType,
@@ -451,6 +464,12 @@ function hydrateProjectCard(project: Record<string, any>, includeRates = true) {
     mrp_per_sqyd: includeRates ? resolvedMrp : null,
     freelancer_rate_per_sqyd: includeRates ? resolvedFreelancerRate : null,
     commission_release_pct: Number(project.commission_release_pct ?? 25),
+    is_new_project: isNewProject,
+    new_project_since: isNewProject && launchedAtRaw ? new Date(launchedMs).toISOString() : null,
+    new_project_until: isNewProject && Number.isFinite(newProjectUntilMs) ? new Date(newProjectUntilMs).toISOString() : null,
+    announced_at: project.announced_at || null,
+    approved_at: project.approved_at || null,
+    created_at: project.created_at || null,
     builder_name: builder?.brand_name || 'Developer',
     builder_verification: builder?.verification_status || 'PENDING',
     rates_hidden: !includeRates,
@@ -1647,6 +1666,286 @@ apiRouter.post('/master/referrals', requireAuth, requireMaster, async (req: Auth
   }
 });
 
+// ---------- PARTNER SCHEMES & CUSTOM OFFERS ----------
+
+const PARTNER_OFFER_THEMES = ['GOLD', 'RED', 'TEAL', 'NAVY'] as const;
+const PARTNER_OFFER_MODES = ['BANNER', 'POPUP', 'BOTH'] as const;
+const PARTNER_OFFER_AUDIENCES = ['PARTNER_PORTAL', 'HOME_PAGE', 'BOTH'] as const;
+const PARTNER_OFFER_TARGETS = ['NONE', 'PROJECTS', 'COMMISSION', 'MYSALE', 'LEADERBOARD', 'ACCOUNT'] as const;
+
+const partnerOfferInputSchema = z.object({
+  badge_label: z.string().trim().min(2).max(40).default('Special Scheme'),
+  title: z.string().trim().min(3).max(120),
+  message: z.string().trim().min(4).max(360),
+  highlight_value: z.string().trim().max(40).default(''),
+  theme: z.enum(PARTNER_OFFER_THEMES).default('GOLD'),
+  display_mode: z.enum(PARTNER_OFFER_MODES).default('BOTH'),
+  audience: z.enum(PARTNER_OFFER_AUDIENCES).default('PARTNER_PORTAL'),
+  cta_label: z.string().trim().max(40).default(''),
+  cta_target: z.enum(PARTNER_OFFER_TARGETS).default('NONE'),
+  valid_until: z
+    .string()
+    .trim()
+    .regex(/^$|^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD format or leave blank')
+    .default(''),
+  is_active: z.boolean().default(true),
+});
+
+function canManagePartnerOffers(userId: string): boolean {
+  const roles = getUserRoles(userId);
+  return (
+    roles.includes('MASTER') ||
+    roles.includes('OPS') ||
+    (roles.includes('ADMIN') && userHasPermission(userId, 'manage_policies'))
+  );
+}
+
+function getPartnerOffers(): Array<Record<string, any>> {
+  const db = getDb();
+  const row = (db.platform_settings || []).find((s) => s.setting_key === 'global');
+  return Array.isArray(row?.partner_offers) ? (row.partner_offers as Array<Record<string, any>>) : [];
+}
+
+function normalizeOfferAudience(raw: unknown): (typeof PARTNER_OFFER_AUDIENCES)[number] {
+  return PARTNER_OFFER_AUDIENCES.includes(raw as (typeof PARTNER_OFFER_AUDIENCES)[number])
+    ? (raw as (typeof PARTNER_OFFER_AUDIENCES)[number])
+    : 'PARTNER_PORTAL';
+}
+
+function formatPublicOffer(o: Record<string, any>) {
+  return {
+    offer_id: String(o.offer_id),
+    badge_label: String(o.badge_label || 'Special Scheme'),
+    title: String(o.title || ''),
+    message: String(o.message || ''),
+    highlight_value: String(o.highlight_value || ''),
+    theme: (PARTNER_OFFER_THEMES.includes(o.theme) ? o.theme : 'GOLD') as (typeof PARTNER_OFFER_THEMES)[number],
+    display_mode: (PARTNER_OFFER_MODES.includes(o.display_mode) ? o.display_mode : 'BOTH') as (typeof PARTNER_OFFER_MODES)[number],
+    audience: normalizeOfferAudience(o.audience),
+    cta_label: String(o.cta_label || ''),
+    cta_target: (PARTNER_OFFER_TARGETS.includes(o.cta_target) ? o.cta_target : 'NONE') as (typeof PARTNER_OFFER_TARGETS)[number],
+    valid_until: o.valid_until ? String(o.valid_until) : null,
+    is_active: true,
+    updated_at: String(o.updated_at || o.created_at || ''),
+  };
+}
+
+async function savePartnerOffers(nextOffers: Array<Record<string, any>>, userId: string): Promise<void> {
+  const db = getDb();
+  const nowIso = new Date().toISOString();
+  const existing = (db.platform_settings || []).find((s) => s.setting_key === 'global');
+  if (existing) {
+    await updateDoc(
+      'platform_settings',
+      (s) => s.setting_key === 'global',
+      (s) => ({
+        ...s,
+        partner_offers: nextOffers,
+        updated_by: userId,
+        updated_at: nowIso,
+      })
+    );
+  } else {
+    await appendDoc('platform_settings', {
+      _id: 'global',
+      setting_key: 'global',
+      show_live_ledger: true,
+      tier_program: DEFAULT_TIER_PROGRAM,
+      referral_program: DEFAULT_REFERRAL_PROGRAM,
+      partner_offers: nextOffers,
+      updated_by: userId,
+      updated_at: nowIso,
+    });
+  }
+}
+
+function isPartnerOfferCurrentlyLive(offer: Record<string, any>): boolean {
+  if (!offer || !offer.is_active) return false;
+  const until = String(offer.valid_until || '').trim();
+  if (!until) return true;
+  const endMs = new Date(`${until}T23:59:59.999Z`).getTime();
+  return Number.isFinite(endMs) && endMs >= Date.now();
+}
+
+apiRouter.get('/public/offers', (_req, res) => {
+  const live = getPartnerOffers()
+    .filter((o) => {
+      if (!isPartnerOfferCurrentlyLive(o)) return false;
+      const audience = normalizeOfferAudience(o.audience);
+      return audience === 'HOME_PAGE' || audience === 'BOTH';
+    })
+    .sort(
+      (a, b) =>
+        new Date(b.updated_at || b.created_at || 0).getTime() -
+        new Date(a.updated_at || a.created_at || 0).getTime()
+    )
+    .map(formatPublicOffer);
+
+  res.json({
+    banner_offers: live.filter((o) => o.display_mode === 'BANNER' || o.display_mode === 'BOTH'),
+    popup_offers: live.filter((o) => o.display_mode === 'POPUP' || o.display_mode === 'BOTH'),
+  });
+});
+
+apiRouter.get('/admin/partner-offers', requireAuth, (req: AuthedRequest, res) => {
+  if (!canManagePartnerOffers(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to manage partner offers.' });
+    return;
+  }
+  const offers = [...getPartnerOffers()]
+    .sort(
+      (a, b) => new Date(b.updated_at || b.created_at || 0).getTime() - new Date(a.updated_at || a.created_at || 0).getTime()
+    )
+    .map((o) => ({ ...o, audience: normalizeOfferAudience(o.audience) }));
+  res.json({ offers });
+});
+
+apiRouter.post('/admin/partner-offers', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canManagePartnerOffers(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to create partner offers.' });
+    return;
+  }
+  try {
+    const body = partnerOfferInputSchema.parse(req.body);
+    const nowIso = new Date().toISOString();
+    const offerId = crypto.randomUUID();
+    const offer = {
+      offer_id: offerId,
+      ...body,
+      valid_until: body.valid_until || null,
+      created_by: req.auth!.user_id,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    const nextOffers = [offer, ...getPartnerOffers()];
+    await savePartnerOffers(nextOffers, req.auth!.user_id);
+    await writeAudit(req.auth!.user_id, 'platform_settings', offerId, 'PARTNER_OFFER_CREATED', null, offer);
+    res.status(201).json({ offer, offers: nextOffers });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to create partner offer.' });
+  }
+});
+
+apiRouter.patch('/admin/partner-offers/:offerId', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canManagePartnerOffers(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to update partner offers.' });
+    return;
+  }
+  try {
+    const current = getPartnerOffers();
+    const existing = current.find((o) => o.offer_id === req.params.offerId);
+    if (!existing) {
+      res.status(404).json({ error: 'Partner offer not found.' });
+      return;
+    }
+    const patch = partnerOfferInputSchema.partial().parse(req.body);
+    const nowIso = new Date().toISOString();
+    const updated = {
+      ...existing,
+      ...patch,
+      audience: normalizeOfferAudience(patch.audience ?? existing.audience),
+      valid_until:
+        patch.valid_until !== undefined ? patch.valid_until || null : existing.valid_until || null,
+      updated_at: nowIso,
+    };
+    const nextOffers = current.map((o) => (o.offer_id === existing.offer_id ? updated : o));
+    await savePartnerOffers(nextOffers, req.auth!.user_id);
+    await writeAudit(req.auth!.user_id, 'platform_settings', existing.offer_id, 'PARTNER_OFFER_UPDATED', existing, updated);
+    res.json({ offer: updated, offers: nextOffers });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to update partner offer.' });
+  }
+});
+
+apiRouter.delete('/admin/partner-offers/:offerId', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canManagePartnerOffers(req.auth!.user_id)) {
+    res.status(403).json({ error: 'Admin or Master access required to delete partner offers.' });
+    return;
+  }
+  try {
+    const current = getPartnerOffers();
+    const existing = current.find((o) => o.offer_id === req.params.offerId);
+    if (!existing) {
+      res.status(404).json({ error: 'Partner offer not found.' });
+      return;
+    }
+    const nextOffers = current.filter((o) => o.offer_id !== existing.offer_id);
+    await savePartnerOffers(nextOffers, req.auth!.user_id);
+    await writeAudit(req.auth!.user_id, 'platform_settings', existing.offer_id, 'PARTNER_OFFER_DELETED', existing, null);
+    res.json({ deleted: true, offers: nextOffers });
+  } catch {
+    res.status(500).json({ error: 'Failed to delete partner offer.' });
+  }
+});
+
+apiRouter.get('/partners/offers', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const partnerId = getPartnerIdForUser(req.auth!.user_id);
+  if (!partnerId) {
+    res.json({ banner_offers: [], popup_offers: [] });
+    return;
+  }
+  const partner = db.partner_profiles.find((p) => p.partner_id === partnerId);
+  const seenIds = new Set<string>(
+    Array.isArray(partner?.seen_offer_ids)
+      ? partner.seen_offer_ids.map((id: unknown) => String(id))
+      : []
+  );
+
+  const live = getPartnerOffers()
+    .filter((o) => {
+      if (!isPartnerOfferCurrentlyLive(o)) return false;
+      const audience = normalizeOfferAudience(o.audience);
+      return audience === 'PARTNER_PORTAL' || audience === 'BOTH';
+    })
+    .sort(
+      (a, b) =>
+        new Date(b.updated_at || b.created_at || 0).getTime() -
+        new Date(a.updated_at || a.created_at || 0).getTime()
+    )
+    .map(formatPublicOffer);
+
+  res.json({
+    banner_offers: live.filter((o) => o.display_mode === 'BANNER' || o.display_mode === 'BOTH'),
+    popup_offers: live.filter(
+      (o) => (o.display_mode === 'POPUP' || o.display_mode === 'BOTH') && !seenIds.has(o.offer_id)
+    ),
+  });
+});
+
+apiRouter.post('/partners/offers/:offerId/dismiss', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const partnerId = getPartnerIdForUser(req.auth!.user_id);
+    if (!partnerId) {
+      res.status(403).json({ error: 'Partner account required.' });
+      return;
+    }
+    const exists = getPartnerOffers().some((o) => o.offer_id === req.params.offerId);
+    if (!exists) {
+      res.status(404).json({ error: 'Offer not found.' });
+      return;
+    }
+    await updateDoc(
+      'partner_profiles',
+      (p) => p.partner_id === partnerId,
+      (p) => {
+        const existing: string[] = Array.isArray(p.seen_offer_ids)
+          ? p.seen_offer_ids.map((id: unknown) => String(id))
+          : [];
+        return {
+          ...p,
+          seen_offer_ids: Array.from(new Set([...existing, String(req.params.offerId)])),
+        };
+      }
+    );
+    res.json({ dismissed: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to dismiss offer.' });
+  }
+});
+
 // ---------- DYNAMIC WEBSITE POLICIES ----------
 
 apiRouter.get('/policies', (_req, res) => {
@@ -1881,7 +2180,17 @@ apiRouter.get('/overview', attachOptionalAuth, (req: AuthedRequest, res) => {
       partner_payouts_settled: totalPaidOut,
     },
     funnel,
-    featured_projects: activeProjects.map((p) => hydrateProjectCard(p, revealRates)),
+    featured_projects: activeProjects
+      .map((p) => hydrateProjectCard(p, revealRates))
+      .sort((a, b) => {
+        if (Boolean(a.is_new_project) !== Boolean(b.is_new_project)) {
+          return a.is_new_project ? -1 : 1;
+        }
+        return (
+          new Date(b.announced_at || b.approved_at || b.created_at || 0).getTime() -
+          new Date(a.announced_at || a.approved_at || a.created_at || 0).getTime()
+        );
+      }),
     recent_audit:
       req.auth &&
       (getUserRoles(req.auth.user_id).some((r) => r === 'MASTER' || r === 'OPS' || r === 'FINANCE') ||
@@ -1961,19 +2270,29 @@ apiRouter.get('/projects', attachOptionalAuth, (req: AuthedRequest, res) => {
 
   res.json({
     rates_hidden: !isAuthed,
-    projects: filtered.map((p) => {
-      const card = hydrateProjectCard(p, isAuthed);
-      const isOwnProject =
-        Boolean(req.auth) &&
-        (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
-      if (isOwnProject || canSeeAll) {
-        return {
-          ...card,
-          pending_change_request: getPendingChangeSummary(p.project_id, db),
-        };
-      }
-      return card;
-    }),
+    projects: filtered
+      .map((p) => {
+        const card = hydrateProjectCard(p, isAuthed);
+        const isOwnProject =
+          Boolean(req.auth) &&
+          (p.submitted_by === req.auth!.user_id || builderIds.includes(p.builder_id));
+        if (isOwnProject || canSeeAll) {
+          return {
+            ...card,
+            pending_change_request: getPendingChangeSummary(p.project_id, db),
+          };
+        }
+        return card;
+      })
+      .sort((a, b) => {
+        if (Boolean(a.is_new_project) !== Boolean(b.is_new_project)) {
+          return a.is_new_project ? -1 : 1;
+        }
+        return (
+          new Date(b.announced_at || b.approved_at || b.created_at || 0).getTime() -
+          new Date(a.announced_at || a.approved_at || a.created_at || 0).getTime()
+        );
+      }),
     builders: buildersOut.map((b) => ({
       builder_id: b.builder_id,
       brand_name: b.brand_name,
@@ -3000,6 +3319,97 @@ apiRouter.post('/partners/commission-alerts/:bookingId/dismiss', requireAuth, as
   }
 });
 
+apiRouter.get('/partners/new-project-alerts', requireAuth, (req: AuthedRequest, res) => {
+  const db = getDb();
+  const partnerId = getPartnerIdForUser(req.auth!.user_id);
+  if (!partnerId) {
+    res.json({ alerts: [] });
+    return;
+  }
+  const partner = db.partner_profiles.find((p) => p.partner_id === partnerId);
+  const seenIds = new Set<string>(
+    Array.isArray(partner?.seen_project_alert_ids)
+      ? partner.seen_project_alert_ids.map((id: unknown) => String(id))
+      : []
+  );
+
+  const alerts = db.projects
+    .filter((p) => {
+      if (!p.announce_to_partners) return false;
+      if (seenIds.has(String(p.project_id))) return false;
+      return isProjectPubliclyLive(p, db);
+    })
+    .sort(
+      (a, b) =>
+        new Date(b.announced_at || b.approved_at || b.created_at).getTime() -
+        new Date(a.announced_at || a.approved_at || a.created_at).getTime()
+    )
+    .map((p) => {
+      const builder = db.builders.find((b) => b.builder_id === p.builder_id);
+      const { activeVersion } = getActiveMandateForProject(p.project_id, db);
+      const availableUnits =
+        p.category === 'PLOTS'
+          ? (db.plot_units || []).filter((pl) => pl.project_id === p.project_id && pl.status === 'AVAILABLE').length
+          : (db.tower_units || []).filter((tu) => tu.project_id === p.project_id && tu.status === 'AVAILABLE').length;
+      const resolvedMrp = p.mrp_per_sqyd ?? p.price_per_sqyd ?? null;
+      return {
+        project_id: p.project_id,
+        project_name: p.project_name,
+        builder_name: builder?.brand_name || 'Verified Developer',
+        city: p.city || '',
+        address: p.address || '',
+        category: p.category,
+        build_type: resolveProjectBuildType(p),
+        rera_ref: p.rera_ref || '',
+        cover_image_url: p.cover_image_url || '',
+        summary: p.summary || '',
+        price_per_sqyd: resolvedMrp ? String(resolvedMrp) : null,
+        freelancer_rate_per_sqyd: p.freelancer_rate_per_sqyd ? String(p.freelancer_rate_per_sqyd) : null,
+        available_units: availableUnits,
+        commission_rate_type: activeVersion?.rate_type || null,
+        commission_rate_value: activeVersion?.rate_value ? String(activeVersion.rate_value) : null,
+        commission_basis: activeVersion?.calculation_basis || null,
+        partner_share_pct: activeVersion?.partner_share_pct ? String(activeVersion.partner_share_pct) : null,
+        protection_days: activeVersion?.protection_days ? Number(activeVersion.protection_days) : null,
+        approved_at: p.announced_at || p.approved_at || p.created_at,
+      };
+    });
+
+  res.json({ alerts });
+});
+
+apiRouter.post('/partners/new-project-alerts/:projectId/dismiss', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const db = getDb();
+    const partnerId = getPartnerIdForUser(req.auth!.user_id);
+    if (!partnerId) {
+      res.status(403).json({ error: 'Partner account required.' });
+      return;
+    }
+    const project = db.projects.find((p) => p.project_id === req.params.projectId);
+    if (!project || !isProjectPubliclyLive(project, db)) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    await updateDoc(
+      'partner_profiles',
+      (p) => p.partner_id === partnerId,
+      (p) => {
+        const existing: string[] = Array.isArray(p.seen_project_alert_ids)
+          ? p.seen_project_alert_ids.map((id: unknown) => String(id))
+          : [];
+        return {
+          ...p,
+          seen_project_alert_ids: Array.from(new Set([...existing, String(project.project_id)])),
+        };
+      }
+    );
+    res.json({ dismissed: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to dismiss project alert.' });
+  }
+});
+
 apiRouter.patch('/partners/me', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const body = z
@@ -3889,6 +4299,8 @@ apiRouter.post('/projects', requireAuth, requirePerm('manage_projects', 'OPS', '
       submitted_by: req.auth!.user_id,
       approved_by: canGoLiveNow ? req.auth!.user_id : null,
       approved_at: canGoLiveNow ? nowIso : null,
+      announce_to_partners: canGoLiveNow,
+      announced_at: canGoLiveNow ? nowIso : null,
       approval_note: '',
       approval_checklist: canGoLiveNow
         ? {
@@ -4057,6 +4469,12 @@ apiRouter.post('/projects/:id/approval', requireAuth, async (req: AuthedRequest,
         status: body.status,
         approved_by: userId,
         approved_at: nowIso,
+        ...(body.status === 'ACTIVE'
+          ? {
+              announce_to_partners: true,
+              announced_at: nowIso,
+            }
+          : {}),
         approval_note: body.note || '',
         approval_checklist: checklistPayload,
       })

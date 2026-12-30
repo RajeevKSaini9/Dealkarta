@@ -16,6 +16,7 @@ import {
 import { apiFetch, formatINRCompact, formatRate, humanize } from '../lib/api';
 import type { OverviewData, ProjectCard, TiersResponse } from '../types';
 import { LeaderboardTable } from './LeaderboardView';
+import { NewProjectBannerBadge } from './NewProjectBannerBadge';
 
 interface OverviewViewProps {
   data: OverviewData;
@@ -267,7 +268,9 @@ export function OverviewView({
                   key={p.project_id}
                   type="button"
                   onClick={() => onSelectProject(p)}
-                  className="group flex flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-[#C9971A] hover:shadow-lg"
+                  className={`group flex flex-col overflow-hidden rounded-3xl border bg-white text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-[#C9971A] hover:shadow-lg ${
+                    p.is_new_project ? 'border-[#EE2A24]/45 ring-1 ring-[#EE2A24]/20' : 'border-slate-200'
+                  }`}
                 >
                   <div className="relative aspect-[4/3] w-full overflow-hidden bg-slate-100">
                     {p.cover_image_url && (
@@ -278,6 +281,7 @@ export function OverviewView({
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                       />
                     )}
+                    <NewProjectBannerBadge isNew={p.is_new_project} until={p.new_project_until} variant="card" />
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/60 to-transparent" />
                     <span className="absolute bottom-3 left-3 text-xs font-semibold text-white">
                       {p.city} · {humanize(p.category)}

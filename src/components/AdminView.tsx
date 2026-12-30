@@ -16,6 +16,7 @@ import {
   type TierRewardType,
 } from '../types';
 import { AdminBuildersView } from './AdminBuildersView';
+import { AdminOffersPanel } from './AdminOffersPanel';
 import { PartnerKycModal } from './PartnerKycModal';
 import { PolicyDocumentBody } from './PolicyModal';
 
@@ -133,7 +134,7 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
   const canViewAudit = hasUserPerm(user, 'view_audit', 'OPS', 'FINANCE');
 
   const [data, setData] = useState<AdminData | null>(null);
-  const [subTab, setSubTab] = useState<'master' | 'builders' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit'>(
+  const [subTab, setSubTab] = useState<'master' | 'builders' | 'offers' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit'>(
     isMaster ? 'master' : canManagePolicies ? 'policies' : 'builders'
   );
   const [selectedBuilderId, setSelectedBuilderId] = useState<string | null>(null);
@@ -758,7 +759,7 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
   const pendingApprovalCount =
     (data?.pending_projects || []).filter((p) => p.status === 'PENDING_APPROVAL').length +
     (data?.pending_project_changes || []).filter((r) => r.status === 'PENDING').length;
-  const tabs: Array<['master' | 'builders' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit', string]> = [];
+  const tabs: Array<['master' | 'builders' | 'offers' | 'policies' | 'queues' | 'tickets' | 'notifications' | 'audit', string]> = [];
   if (isMaster) tabs.push(['master', 'Master Controls']);
   if (data || isMaster) {
     tabs.push([
@@ -766,6 +767,7 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
       data ? `Builders (${data.builders.length})` : 'Builders',
     ]);
   }
+  if (isMaster || canManagePolicies) tabs.push(['offers', 'Partner Offers']);
   if (canManagePolicies) tabs.push(['policies', 'Policies']);
   if (data) {
     tabs.push([
@@ -1876,6 +1878,9 @@ export function AdminView({ user, onDataChanged }: AdminViewProps) {
             </table>
           </div>
         </div>
+      )}
+      {subTab === 'offers' && (isMaster || canManagePolicies) && (
+        <AdminOffersPanel onChanged={onDataChanged} />
       )}
       {subTab === 'policies' && canManagePolicies && (() => {
         const activePolicy = policies.find((p) => p.slug === selectedSlug);

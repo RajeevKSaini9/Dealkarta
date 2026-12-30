@@ -4,6 +4,7 @@ import { apiFetch, formatDate, formatINR, formatINRCompact, formatRate, hasUserP
 import type { AuthUser, ProjectCard, ProjectDetailResponse } from '../types';
 import { BuilderManagersSection } from './BuilderManagersSection';
 import { EditProjectModal } from './EditProjectModal';
+import { NewProjectBannerBadge } from './NewProjectBannerBadge';
 import { PlotInventoryView } from './PlotInventoryView';
 import { TowerInventoryView } from './TowerInventoryView';
 
@@ -390,7 +391,9 @@ export function ProjectsView({
           </div>
         )}
 
-        <div className="grid grid-cols-1 items-stretch gap-6 overflow-hidden rounded-xl border border-slate-200 bg-white lg:grid-cols-12">
+        <div className={`grid grid-cols-1 items-stretch gap-6 overflow-hidden rounded-xl border bg-white lg:grid-cols-12 ${
+          p.is_new_project ? 'border-[#EE2A24]/45 ring-1 ring-[#EE2A24]/15' : 'border-slate-200'
+        }`}>
           <div className="relative min-h-[220px] bg-slate-100 lg:col-span-5">
             {p.cover_image_url && (
               <img
@@ -400,6 +403,7 @@ export function ProjectsView({
                 className="h-full w-full object-cover"
               />
             )}
+            <NewProjectBannerBadge isNew={p.is_new_project} until={p.new_project_until} variant="detail" />
           </div>
           <div className="flex flex-col justify-between p-6 lg:col-span-7">
             <div>
@@ -1190,7 +1194,9 @@ export function ProjectsView({
                 key={p.project_id}
                 type="button"
                 onClick={() => loadDetail(p.project_id)}
-                className="group grid grid-cols-1 overflow-hidden rounded-xl border border-slate-200 bg-white text-left transition-colors hover:border-slate-400 sm:grid-cols-12"
+                className={`group grid grid-cols-1 overflow-hidden rounded-xl border bg-white text-left transition-colors hover:border-slate-400 sm:grid-cols-12 ${
+                  p.is_new_project ? 'border-[#EE2A24]/45 ring-1 ring-[#EE2A24]/15' : 'border-slate-200'
+                }`}
               >
                 <div className="relative min-h-[180px] bg-slate-100 sm:col-span-5">
                   <div className="absolute inset-0 flex items-center justify-center text-slate-300">
@@ -1207,6 +1213,7 @@ export function ProjectsView({
                       }}
                     />
                   )}
+                  <NewProjectBannerBadge isNew={p.is_new_project} until={p.new_project_until} variant="card" />
                 </div>
                 <div className="flex flex-col justify-between p-5 sm:col-span-7">
                   <div>

@@ -36,10 +36,15 @@ async function startServer() {
           enforce: 'post',
           transform(code, id) {
             if (id.includes('/vite/dist/client/client.mjs')) {
-              return code.replace(
-                'transport.connect(createHMRHandler(handleMessage));',
-                '/* HMR WebSocket disabled in middleware mode */'
-              );
+              return code
+                .replace(
+                  'transport.connect(createHMRHandler(handleMessage));',
+                  '/* HMR WebSocket disabled in middleware mode */'
+                )
+                .replace(
+                  'throw new SendBeforeConnectError("send was called before connect");',
+                  'return;'
+                );
             }
           },
         },
