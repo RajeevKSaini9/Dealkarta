@@ -4,6 +4,7 @@ import { env } from './server/config/env.js';
 import { ensureStoreReady, initStore } from './server/db/store.js';
 import { apiRouter } from './server/routes/api.js';
 import { sanitizeBodyMiddleware } from './server/utils/security.js';
+import { getStorageMode } from './server/utils/storage.js';
 
 async function startServer() {
   const mode = await initStore();
@@ -22,7 +23,12 @@ async function startServer() {
   app.use(sanitizeBodyMiddleware);
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'DealKarta', db_mode: mode });
+    res.json({
+      status: 'ok',
+      service: 'DealKarta',
+      db_mode: mode,
+      storage_mode: getStorageMode(),
+    });
   });
 
   app.use('/api', async (_req, res, next) => {

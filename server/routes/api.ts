@@ -48,15 +48,17 @@ import {
   type PermissionKey,
   type RoleCode,
 } from '../utils/security.js';
+import {
+  readUploadedFile,
+  storeUploadedFile,
+  uploadedFileExists,
+} from '../utils/storage.js';
 import type { NextFunction } from 'express';
 
 export const apiRouter = Router();
 
 const PUBLIC_CONTACT_EMAIL = 'info@dealkarta.com';
 const MASTER_LOGIN_EMAIL = 'dealkartaofficial@gmail.com';
-const UPLOADS_DIR = path.resolve(process.cwd(), 'server', 'uploads');
-const KYC_UPLOADS_DIR = path.resolve(UPLOADS_DIR, 'kyc');
-const PAYMENT_UPLOADS_DIR = path.resolve(UPLOADS_DIR, 'payments');
 
 const ALLOWED_UPLOAD_MIMES: Record<string, { ext: string; maxBytes: number; kind: 'PHOTO' | 'BROCHURE' }> = {
   'image/jpeg': { ext: '.jpg', maxBytes: 8 * 1024 * 1024, kind: 'PHOTO' },
@@ -2510,14 +2512,8 @@ apiRouter.post(
         return;
       }
 
-      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
       const safeName = `${crypto.randomUUID()}${spec.ext}`;
-      const resolvedPath = path.resolve(UPLOADS_DIR, safeName);
-      if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep)) {
-        res.status(400).json({ error: 'Invalid upload destination.' });
-        return;
-      }
-      fs.writeFileSync(resolvedPath, buffer);
+      await storeUploadedFile('projects', safeName, buffer, mime);
 
       const cleanOriginalName = path.basename(body.filename).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
       res.status(201).json({
@@ -2534,26 +2530,30 @@ apiRouter.post(
   }
 );
 
-apiRouter.get('/uploads/:filename', (req, res) => {
+apiRouter.get('/uploads/:filename', async (req, res) => {
   const filename = String(req.params.filename || '');
   if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp|pdf)$/i.test(filename)) {
     res.status(400).json({ error: 'Invalid file identifier.' });
     return;
   }
-  const resolvedPath = path.resolve(UPLOADS_DIR, filename);
-  if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
-    res.status(404).json({ error: 'File not found.' });
-    return;
+  try {
+    const file = await readUploadedFile('projects', filename);
+    if (!file) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const mime = EXT_TO_MIME[ext] || file.contentType || 'application/octet-stream';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (ext === '.pdf') {
+      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    }
+    res.send(file.buffer);
+  } catch {
+    res.status(500).json({ error: 'Unable to retrieve file.' });
   }
-  const ext = path.extname(filename).toLowerCase();
-  const mime = EXT_TO_MIME[ext] || 'application/octet-stream';
-  res.setHeader('Content-Type', mime);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'public, max-age=86400');
-  if (ext === '.pdf') {
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-  }
-  res.sendFile(resolvedPath);
 });
 
 // ---------- PRIVATE PARTNER KYC DOCUMENT UPLOADS ----------
@@ -2618,14 +2618,8 @@ apiRouter.post('/uploads/kyc-doc', requireAuth, async (req: AuthedRequest, res) 
       return;
     }
 
-    fs.mkdirSync(KYC_UPLOADS_DIR, { recursive: true });
     const safeName = `${crypto.randomUUID()}${spec.ext}`;
-    const resolvedPath = path.resolve(KYC_UPLOADS_DIR, safeName);
-    if (!resolvedPath.startsWith(KYC_UPLOADS_DIR + path.sep)) {
-      res.status(400).json({ error: 'Invalid upload destination.' });
-      return;
-    }
-    fs.writeFileSync(resolvedPath, buffer);
+    await storeUploadedFile('kyc', safeName, buffer, mime);
 
     const cleanOriginalName = path.basename(body.filename).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
     res.status(201).json({
@@ -2641,7 +2635,7 @@ apiRouter.post('/uploads/kyc-doc', requireAuth, async (req: AuthedRequest, res) 
   }
 });
 
-apiRouter.get('/kyc-files/:filename', requireAuth, (req: AuthedRequest, res) => {
+apiRouter.get('/kyc-files/:filename', requireAuth, async (req: AuthedRequest, res) => {
   const filename = String(req.params.filename || '');
   if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp|pdf)$/i.test(filename)) {
     res.status(400).json({ error: 'Invalid file identifier.' });
@@ -2667,20 +2661,24 @@ apiRouter.get('/kyc-files/:filename', requireAuth, (req: AuthedRequest, res) => 
     }
   }
 
-  const resolvedPath = path.resolve(KYC_UPLOADS_DIR, filename);
-  if (!resolvedPath.startsWith(KYC_UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
-    res.status(404).json({ error: 'KYC document file not found.' });
-    return;
+  try {
+    const file = await readUploadedFile('kyc', filename);
+    if (!file) {
+      res.status(404).json({ error: 'KYC document file not found.' });
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const mime = EXT_TO_MIME[ext] || file.contentType || 'application/octet-stream';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (ext === '.pdf') {
+      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    }
+    res.send(file.buffer);
+  } catch {
+    res.status(500).json({ error: 'Unable to retrieve KYC document.' });
   }
-  const ext = path.extname(filename).toLowerCase();
-  const mime = EXT_TO_MIME[ext] || 'application/octet-stream';
-  res.setHeader('Content-Type', mime);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'private, no-store');
-  if (ext === '.pdf') {
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-  }
-  res.sendFile(resolvedPath);
 });
 
 // Payment receipt proof upload & authenticated serving
@@ -2731,14 +2729,8 @@ apiRouter.post('/uploads/payment-proof', requireAuth, async (req: AuthedRequest,
       return;
     }
 
-    fs.mkdirSync(PAYMENT_UPLOADS_DIR, { recursive: true });
     const safeName = `${crypto.randomUUID()}${spec.ext}`;
-    const resolvedPath = path.resolve(PAYMENT_UPLOADS_DIR, safeName);
-    if (!resolvedPath.startsWith(PAYMENT_UPLOADS_DIR + path.sep)) {
-      res.status(400).json({ error: 'Invalid upload destination.' });
-      return;
-    }
-    fs.writeFileSync(resolvedPath, buffer);
+    await storeUploadedFile('payments', safeName, buffer, mime);
 
     const cleanOriginalName = path.basename(body.filename).replace(/[^\w.\- ()]/g, '_').slice(0, 120);
     res.status(201).json({
@@ -2754,7 +2746,7 @@ apiRouter.post('/uploads/payment-proof', requireAuth, async (req: AuthedRequest,
   }
 });
 
-apiRouter.get('/payment-proofs/:filename', requireAuth, (req: AuthedRequest, res) => {
+apiRouter.get('/payment-proofs/:filename', requireAuth, async (req: AuthedRequest, res) => {
   const filename = String(req.params.filename || '');
   if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp|pdf)$/i.test(filename)) {
     res.status(400).json({ error: 'Invalid file identifier.' });
@@ -2797,20 +2789,24 @@ apiRouter.get('/payment-proofs/:filename', requireAuth, (req: AuthedRequest, res
     }
   }
 
-  const resolvedPath = path.resolve(PAYMENT_UPLOADS_DIR, filename);
-  if (!resolvedPath.startsWith(PAYMENT_UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
-    res.status(404).json({ error: 'Payment proof file not found.' });
-    return;
+  try {
+    const file = await readUploadedFile('payments', filename);
+    if (!file) {
+      res.status(404).json({ error: 'Payment proof file not found.' });
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const mime = EXT_TO_MIME[ext] || file.contentType || 'application/octet-stream';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (ext === '.pdf') {
+      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    }
+    res.send(file.buffer);
+  } catch {
+    res.status(500).json({ error: 'Unable to retrieve payment proof.' });
   }
-  const ext = path.extname(filename).toLowerCase();
-  const mime = EXT_TO_MIME[ext] || 'application/octet-stream';
-  res.setHeader('Content-Type', mime);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'private, no-store');
-  if (ext === '.pdf') {
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-  }
-  res.sendFile(resolvedPath);
 });
 
 apiRouter.post('/partners/kyc-documents', requireAuth, async (req: AuthedRequest, res) => {
@@ -7417,8 +7413,8 @@ apiRouter.post('/bookings/:id/record-payment', requireAuth, async (req: AuthedRe
         res.status(400).json({ error: 'Invalid payment proof file reference.' });
         return;
       }
-      const resolvedProof = path.resolve(PAYMENT_UPLOADS_DIR, body.proof_filename);
-      if (!resolvedProof.startsWith(PAYMENT_UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedProof)) {
+      const proofExists = await uploadedFileExists('payments', body.proof_filename);
+      if (!proofExists) {
         res.status(400).json({ error: 'Uploaded payment proof file was not found. Please upload again.' });
         return;
       }
