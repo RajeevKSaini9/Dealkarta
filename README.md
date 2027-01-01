@@ -35,15 +35,36 @@ DealKarta enforces every core BRD invariant across one shared backend and databa
 ## Local Setup (Step-by-Step)
 
 ### Prerequisites
-- **Node.js 20+** (recommended: Node 22 LTS)
-- **npm** (comes with Node.js)
+- **Node.js 22 LTS** (or Node 24+)
+- **npm** (comes with Node.js) — or **Bun** (matches the included `bun.lock`)
 - **Git**
 
 ### 1. Clone the Repository & Install Dependencies
 ```bash
 git clone <YOUR_GITHUB_REPO_URL>
 cd <REPO_FOLDER_NAME>
-npm install
+npm install --legacy-peer-deps
+```
+
+> **Why `--legacy-peer-deps`?**
+> `vite@8` declares an optional peer dependency on `esbuild@^0.27 || ^0.28`, while `drizzle-kit` uses `esbuild@^0.25`. Plain `npm install` stops with `ERESOLVE unable to resolve dependency tree`, whereas `npm install --legacy-peer-deps` installs cleanly.
+>
+> **Alternative (matches `bun.lock`):**
+> ```bash
+> bun install
+> ```
+>
+> **Safe warning to ignore:** On Node.js 22, npm may print `EBADENGINE` warnings for `@firebase/util` / `@firebase/storage-compat` (`>=24.12.0`). The app runs normally on Node 22; upgrading to Node 24+ removes those warnings.
+
+If a previous `npm install` failed halfway, clean and retry:
+```bash
+# macOS / Linux
+rm -rf node_modules package-lock.json
+npm install --legacy-peer-deps
+
+# Windows (PowerShell)
+Remove-Item -Recurse -Force node_modules, package-lock.json -ErrorAction SilentlyContinue
+npm install --legacy-peer-deps
 ```
 
 ### 2. Create Your `.env` File
@@ -91,7 +112,7 @@ SESSION_SECRET=replace-with-a-long-random-secret
 npm run seed
 ```
 
-#### Optional: Email (SMTP) for Real OTP & Consent Emails
+#### Optional: Email (SMTP) for Real OTP, Password Reset & Consent Emails
 ```env
 SMTP_HOST=smtp.example.com
 SMTP_PORT=587
@@ -101,6 +122,13 @@ SMTP_PASS=your_smtp_password
 SMTP_FROM="DealKarta <info@dealkarta.com>"
 ```
 When omitted, OTPs and consent requests still work in preview mode without sending emails.
+
+#### Optional: Azure Blob Storage (Persistent File Uploads)
+```env
+AZURE_STORAGE_CONNECTION_STRING=
+AZURE_STORAGE_CONTAINER_NAME=dealkarta-uploads
+```
+Keep the container **Private** (no anonymous access). When omitted, uploads fall back to local disk (`server/uploads/`).
 
 ### 3. Run the Development Server
 ```bash
@@ -120,9 +148,10 @@ npm run build
 npm start
 ```
 
-### 5. Useful Notes for Local Development
+### 5. Useful Notes & Troubleshooting
+- **`npm install` fails with `ERESOLVE`:** Run `npm install --legacy-peer-deps` (or `bun install`).
 - **Google Sign-In (Firebase Auth):** Uses `firebase-applet-config.json` in the project root. Add `localhost` to **Firebase Console → Authentication → Settings → Authorized domains** if it is not already listed.
-- **Port 3000 Already in Use:** Stop any previous server process or set `PORT=3001` in `.env`.
+- **Port 3000 Already in Use (`EADDRINUSE`):** Stop any previous server process or set `PORT=3001` in `.env`.
 - **Database Reset / Re-seed:** `npm run seed` seeds fresh sample records (RERA-verified projects, builder agreements, mandates, partners, leads, bookings, commission records, payouts, and audit logs).
 - **Never commit `.env` or real secrets** to GitHub.
 
