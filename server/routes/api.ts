@@ -30,7 +30,12 @@ import {
   subDec,
   sumDec,
 } from '../utils/money.js';
-import { isSmtpConfigured, sendBookingConsentEmail, sendSignupOtpEmail } from '../utils/mailer.js';
+import {
+  isSmtpConfigured,
+  sendBookingConsentEmail,
+  sendPasswordResetEmail,
+  sendSignupOtpEmail,
+} from '../utils/mailer.js';
 import {
   ALL_PERMISSIONS,
   attachOptionalAuth,
@@ -1210,6 +1215,208 @@ apiRouter.post('/auth/firebase', requireFirebaseAuth, async (req: FirebaseAuthRe
   } catch (err) {
     console.error('[DealKarta] Firebase auth exchange failed:', err);
     res.status(500).json({ error: 'Google sign-in failed. Please try again.' });
+  }
+});
+
+const PASSWORD_RESET_TTL_MS = 15 * 60_000;
+const PASSWORD_RESET_COOLDOWN_MS = 30_000;
+const PASSWORD_RESET_MAX_ATTEMPTS = 5;
+
+function hashResetSecret(secret: string, salt: string): string {
+  return crypto.createHash('sha256').update(`${salt}:${secret}`).digest('hex');
+}
+
+function verifyResetSecretHash(secret: string, salt: string, expectedHash: string): boolean {
+  const actual = Buffer.from(hashResetSecret(secret, salt), 'hex');
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+apiRouter.post('/auth/forgot-password', async (req, res) => {
+  const genericResponse = {
+    sent: true,
+    message:
+      'If an active account exists for this email address, a password reset code and link have been sent.',
+  };
+  try {
+    const body = z
+      .object({
+        email: z.string().trim().email().max(160),
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const email = normalizeEmail(body.email);
+    const user = db.users.find((u) => u.email === email && u.status === 'ACTIVE');
+    if (!user) {
+      res.json(genericResponse);
+      return;
+    }
+
+    if (user.reset_last_sent_at) {
+      const elapsed = Date.now() - new Date(user.reset_last_sent_at).getTime();
+      if (elapsed < PASSWORD_RESET_COOLDOWN_MS) {
+        res.json(genericResponse);
+        return;
+      }
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const resetSalt = crypto.randomBytes(16).toString('hex');
+    const codeHash = hashResetSecret(code, resetSalt);
+    const tokenHash = hashResetSecret(rawToken, resetSalt);
+    const nowIso = new Date().toISOString();
+    const expiresAtIso = new Date(Date.now() + PASSWORD_RESET_TTL_MS).toISOString();
+    const resetUrl = `${buildConsentBaseUrl(req)}/?reset_token=${rawToken}&reset_email=${encodeURIComponent(email)}`;
+
+    await updateDoc(
+      'users',
+      (u) => u.user_id === user.user_id,
+      (u) => ({
+        ...u,
+        reset_salt: resetSalt,
+        reset_code_hash: codeHash,
+        reset_token_hash: tokenHash,
+        reset_expires_at: expiresAtIso,
+        reset_last_sent_at: nowIso,
+        reset_attempts: 0,
+      })
+    );
+
+    const emailResult = await sendPasswordResetEmail({
+      to: email,
+      fullName: user.full_name || 'DealKarta User',
+      code,
+      resetUrl,
+      expiresAtIso,
+    });
+
+    if (!emailResult.delivered && isSmtpConfigured()) {
+      console.error('[DealKarta] Password reset SMTP delivery issue for user:', user.user_id);
+    }
+
+    res.json({
+      ...genericResponse,
+      email_delivered: emailResult.delivered,
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Unable to process password reset request.' });
+  }
+});
+
+apiRouter.post('/auth/reset-password', async (req, res) => {
+  try {
+    const body = z
+      .object({
+        email: z.string().trim().email().max(160),
+        code: z.string().trim().regex(/^\d{6}$/).optional(),
+        token: z.string().trim().min(32).max(128).optional(),
+        new_password: z.string().min(8).max(128),
+      })
+      .refine((v) => Boolean(v.code || v.token), {
+        message: 'Provide either the 6-digit reset code or reset link token.',
+      })
+      .parse(req.body);
+
+    const db = getDb();
+    const email = normalizeEmail(body.email);
+    const user = db.users.find((u) => u.email === email && u.status === 'ACTIVE');
+    if (
+      !user ||
+      !user.reset_salt ||
+      !user.reset_expires_at ||
+      (!user.reset_code_hash && !user.reset_token_hash)
+    ) {
+      res.status(400).json({ error: 'Invalid or expired reset code or link.' });
+      return;
+    }
+
+    if (new Date(user.reset_expires_at).getTime() < Date.now()) {
+      await updateDoc(
+        'users',
+        (u) => u.user_id === user.user_id,
+        (u) => ({
+          ...u,
+          reset_salt: null,
+          reset_code_hash: null,
+          reset_token_hash: null,
+          reset_expires_at: null,
+          reset_attempts: 0,
+        })
+      );
+      res.status(400).json({ error: 'This reset code or link has expired. Please request a new one.' });
+      return;
+    }
+
+    const attempts = Number(user.reset_attempts || 0);
+    if (attempts >= PASSWORD_RESET_MAX_ATTEMPTS) {
+      await updateDoc(
+        'users',
+        (u) => u.user_id === user.user_id,
+        (u) => ({
+          ...u,
+          reset_salt: null,
+          reset_code_hash: null,
+          reset_token_hash: null,
+          reset_expires_at: null,
+          reset_attempts: 0,
+        })
+      );
+      res.status(429).json({ error: 'Too many invalid attempts. Please request a new reset email.' });
+      return;
+    }
+
+    const codeMatches = Boolean(
+      body.code &&
+        user.reset_code_hash &&
+        verifyResetSecretHash(body.code, String(user.reset_salt), String(user.reset_code_hash))
+    );
+    const tokenMatches = Boolean(
+      body.token &&
+        user.reset_token_hash &&
+        verifyResetSecretHash(body.token, String(user.reset_salt), String(user.reset_token_hash))
+    );
+
+    if (!codeMatches && !tokenMatches) {
+      await updateDoc(
+        'users',
+        (u) => u.user_id === user.user_id,
+        (u) => ({ ...u, reset_attempts: attempts + 1 })
+      );
+      res.status(400).json({ error: 'Invalid or expired reset code or link.' });
+      return;
+    }
+
+    await updateDoc(
+      'users',
+      (u) => u.user_id === user.user_id,
+      (u) => ({
+        ...u,
+        password_hash: hashPassword(body.new_password),
+        email_verified: true,
+        reset_salt: null,
+        reset_code_hash: null,
+        reset_token_hash: null,
+        reset_expires_at: null,
+        reset_last_sent_at: null,
+        reset_attempts: 0,
+      })
+    );
+
+    await writeAudit(user.user_id, 'users', user.user_id, 'PASSWORD_RESET_COMPLETED', null, {
+      method: tokenMatches ? 'EMAIL_LINK' : 'EMAIL_CODE',
+    });
+
+    res.json({
+      ok: true,
+      message: 'Password updated successfully. You can now sign in with your new password.',
+    });
+  } catch (err) {
+    if (handleZodError(err, res)) return;
+    res.status(500).json({ error: 'Failed to reset password.' });
   }
 });
 

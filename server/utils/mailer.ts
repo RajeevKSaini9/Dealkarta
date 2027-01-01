@@ -236,3 +236,109 @@ export async function sendSignupOtpEmail(
     return { delivered: false, mode: 'preview', error: message };
   }
 }
+
+export interface PasswordResetEmailPayload {
+  to: string;
+  fullName: string;
+  code: string;
+  resetUrl: string;
+  expiresAtIso: string;
+}
+
+/**
+ * Sends a single-use password reset email containing both a 6-digit reset code
+ * and a clickable password reset link.
+ */
+export async function sendPasswordResetEmail(
+  payload: PasswordResetEmailPayload
+): Promise<ConsentEmailResult> {
+  const safeName = escapeHtml(payload.fullName);
+  const safeCode = escapeHtml(payload.code);
+  const safeUrl = escapeHtml(payload.resetUrl);
+  const expiryReadable = new Date(payload.expiresAtIso).toLocaleString('en-IN', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+
+  const subject = 'Reset your DealKarta password';
+  const text = [
+    `Hello ${payload.fullName},`,
+    '',
+    'We received a request to reset your DealKarta account password.',
+    '',
+    `Reset Code: ${payload.code}`,
+    '',
+    'You can also open the link below directly to choose a new password:',
+    payload.resetUrl,
+    '',
+    `This code and link expire on ${expiryReadable} and can only be used once.`,
+    'If you did not request a password reset, you can safely ignore this email.',
+    '',
+    'Regards,',
+    'DealKarta Team (info@dealkarta.com)',
+  ].join('\n');
+
+  const html = `
+    <div style="font-family:Inter,Arial,sans-serif;background:#F8FAFC;padding:24px;color:#0F172A;">
+      <div style="max-width:520px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;">
+        <div style="background:#0F172A;color:#FFFFFF;padding:20px 24px;">
+          <p style="margin:0;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#FCA5A5;font-weight:700;">DealKarta</p>
+          <h1 style="margin:6px 0 0;font-size:20px;font-weight:700;">Reset Your Password</h1>
+        </div>
+        <div style="padding:24px;">
+          <p style="margin:0 0 12px;font-size:14px;line-height:1.5;">Hello <strong>${safeName}</strong>,</p>
+          <p style="margin:0 0 18px;font-size:14px;line-height:1.5;color:#334155;">
+            Click the button below or enter the 6-digit reset code on the sign-in screen to set a new password for your DealKarta account.
+          </p>
+          <div style="text-align:center;margin:20px 0;">
+            <a href="${safeUrl}" style="display:inline-block;background:#EE2A24;color:#FFFFFF;text-decoration:none;font-size:14px;font-weight:700;padding:12px 24px;border-radius:10px;">
+              Reset Password
+            </a>
+          </div>
+          <div style="text-align:center;margin:20px 0;padding:16px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;">
+            <p style="margin:0 0 4px;font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#475569;">Or use this 6-digit reset code</p>
+            <p style="margin:0;font-family:monospace;font-size:28px;font-weight:800;letter-spacing:0.22em;color:#0F172A;">${safeCode}</p>
+          </div>
+          <p style="margin:0;font-size:12px;color:#64748B;line-height:1.5;">
+            This link and code expire on ${escapeHtml(expiryReadable)} and can only be used once. If you did not request this, you can safely ignore this email.
+          </p>
+        </div>
+        <div style="border-top:1px solid #E2E8F0;padding:14px 24px;font-size:11px;color:#64748B;text-align:center;">
+          DealKarta · Need help? Contact info@dealkarta.com
+        </div>
+      </div>
+    </div>
+  `;
+
+  if (!isSmtpConfigured()) {
+    console.info(
+      `[PasswordResetMailer] SMTP not configured. Preview reset skipped for ${payload.to}.`
+    );
+    return { delivered: false, mode: 'preview' };
+  }
+
+  try {
+    const transporter = nodemailer.createTransport({
+      host: env.smtpHost,
+      port: env.smtpPort,
+      secure: env.smtpSecure,
+      auth: {
+        user: env.smtpUser,
+        pass: env.smtpPass,
+      },
+    });
+    await transporter.sendMail({
+      from: env.smtpFrom,
+      to: payload.to,
+      subject,
+      text,
+      html,
+    });
+    return { delivered: true, mode: 'smtp' };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'SMTP delivery failed';
+    console.error('[PasswordResetMailer] Failed to send reset email:', message);
+    return { delivered: false, mode: 'preview', error: message };
+  }
+}
+

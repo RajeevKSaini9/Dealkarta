@@ -2,6 +2,8 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   ArrowLeft,
   Building2,
+  Eye,
+  EyeOff,
   FileText,
   Lock,
   MailCheck,
@@ -38,6 +40,9 @@ interface AuthPanelProps {
   onAuthenticated: (user: AuthUser) => void;
   onClose?: () => void;
   inline?: boolean;
+  initialResetToken?: string | null;
+  initialResetEmail?: string | null;
+  onClearResetToken?: () => void;
 }
 
 interface OtpResponse {
@@ -51,11 +56,31 @@ interface OtpResponse {
   preview_otp?: string | null;
 }
 
-export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: AuthPanelProps) {
-  const defaultMode: 'claim' | 'login' | 'register' = authStatus?.bootstrap_available
+export function AuthPanel({
+  authStatus,
+  onAuthenticated,
+  onClose,
+  inline,
+  initialResetToken,
+  initialResetEmail,
+  onClearResetToken,
+}: AuthPanelProps) {
+  const defaultMode: 'claim' | 'login' | 'register' | 'forgot' = initialResetToken
+    ? 'forgot'
+    : authStatus?.bootstrap_available
     ? 'claim'
     : 'login';
-  const [mode, setMode] = useState<'claim' | 'login' | 'register'>(defaultMode);
+  const [mode, setMode] = useState<'claim' | 'login' | 'register' | 'forgot'>(defaultMode);
+  const [forgotStep, setForgotStep] = useState<'request' | 'confirm'>(
+    initialResetToken ? 'confirm' : 'request'
+  );
+  const [resetToken, setResetToken] = useState<string>(initialResetToken || '');
+  const [resetCode, setResetCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [registerRole, setRegisterRole] = useState<'PARTNER' | 'BUILDER'>('PARTNER');
   const [otpStep, setOtpStep] = useState<'form' | 'verify'>('form');
   const [otpCode, setOtpCode] = useState('');
@@ -67,7 +92,7 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
 
   // Common fields
   const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(initialResetEmail || '');
   const [mobile, setMobile] = useState('');
   const [password, setPassword] = useState('');
 
@@ -97,6 +122,17 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
     }, 1000);
     return () => window.clearInterval(t);
   }, [resendCooldown]);
+
+  useEffect(() => {
+    if (initialResetToken) {
+      setMode('forgot');
+      setForgotStep('confirm');
+      setResetToken(initialResetToken);
+      if (initialResetEmail) setEmail(initialResetEmail);
+      setNotice('Email link verified. Choose a new password below.');
+      setError('');
+    }
+  }, [initialResetToken, initialResetEmail]);
 
   function resetOtpState() {
     setOtpStep('form');
@@ -254,6 +290,51 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
           }
           onAuthenticated(res.user);
         }
+      } else if (mode === 'forgot') {
+        if (forgotStep === 'request') {
+          const res = await apiFetch<{ sent: boolean; message: string }>('/api/auth/forgot-password', {
+            method: 'POST',
+            body: JSON.stringify({ email: email.trim() }),
+          });
+          setForgotStep('confirm');
+          setResetCode('');
+          setResetToken('');
+          setNewPassword('');
+          setConfirmPassword('');
+          setNotice(
+            res.message ||
+              'If an active account exists for this email address, a password reset code and link have been sent.'
+          );
+        } else {
+          if (newPassword.length < 8) {
+            throw new Error('New password must be at least 8 characters long.');
+          }
+          if (newPassword !== confirmPassword) {
+            throw new Error('New password and confirm password do not match.');
+          }
+          const payload: Record<string, string> = {
+            email: email.trim(),
+            new_password: newPassword,
+          };
+          if (resetToken) {
+            payload.token = resetToken;
+          } else {
+            payload.code = resetCode.trim();
+          }
+          const res = await apiFetch<{ ok: boolean; message: string }>('/api/auth/reset-password', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          setResetToken('');
+          setResetCode('');
+          setNewPassword('');
+          setConfirmPassword('');
+          setPassword('');
+          setForgotStep('request');
+          setMode('login');
+          onClearResetToken?.();
+          setNotice(res.message || 'Password updated successfully. You can now sign in.');
+        }
       } else {
         const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/login', {
           method: 'POST',
@@ -321,6 +402,10 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
             <h2 className="text-xl font-semibold tracking-tight text-slate-900">
               {mode === 'claim'
                 ? 'Claim Master Account'
+                : mode === 'forgot'
+                ? forgotStep === 'confirm'
+                  ? 'Set a New Password'
+                  : 'Reset Your Password'
                 : mode === 'register'
                 ? otpStep === 'verify'
                   ? 'Verify Your Email OTP'
@@ -332,6 +417,12 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
             <p className="mt-1 text-sm text-slate-600">
               {mode === 'claim'
                 ? 'Create the Master account with full rights to configure the platform, toggle Live Platform Ledger visibility, and assign Admin permissions.'
+                : mode === 'forgot'
+                ? forgotStep === 'confirm'
+                  ? resetToken
+                    ? 'Enter your new password below to complete your reset.'
+                    : 'Enter the 6-digit code sent to your email along with your new password.'
+                  : 'Enter your registered email address and we will send you a password reset link and 6-digit code.'
                 : mode === 'register'
                 ? otpStep === 'verify'
                   ? 'Enter the 6-digit OTP sent to your email. Your account is created and activated only after confirmation.'
@@ -343,58 +434,193 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
           </div>
         </div>
 
-        <div className="mb-5 flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-          {authStatus?.bootstrap_available && (
-            <button
-              type="button"
-              onClick={() => {
-                setMode('claim');
-                setError('');
-                resetOtpState();
-              }}
-              className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                mode === 'claim'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Claim Master
-            </button>
-          )}
+        {mode === 'forgot' ? (
           <button
             type="button"
             onClick={() => {
               setMode('login');
+              setForgotStep('request');
+              setResetToken('');
+              setResetCode('');
+              setNewPassword('');
+              setConfirmPassword('');
               setError('');
-              resetOtpState();
+              setNotice('');
+              onClearResetToken?.();
             }}
-            className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              mode === 'login'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className="mb-4 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900"
           >
-            Sign In
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Back to Sign In</span>
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('register');
-              setError('');
-              resetOtpState();
-            }}
-            className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              mode === 'register'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Create Account
-          </button>
-        </div>
+        ) : (
+          <div className="mb-5 flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+            {authStatus?.bootstrap_available && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('claim');
+                  setError('');
+                  resetOtpState();
+                }}
+                className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  mode === 'claim'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Claim Master
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setMode('login');
+                setError('');
+                resetOtpState();
+              }}
+              className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mode === 'login'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('register');
+                setError('');
+                resetOtpState();
+              }}
+              className={`flex-1 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mode === 'register'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Create Account
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {mode === 'register' && otpStep === 'verify' ? (
+          {mode === 'forgot' ? (
+            <>
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                  Registered Email Address
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  disabled={forgotStep === 'confirm' && Boolean(resetToken)}
+                  placeholder="name@company.com"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900 disabled:bg-slate-50 disabled:text-slate-500"
+                />
+              </div>
+
+              {forgotStep === 'confirm' && (
+                <>
+                  {resetToken ? (
+                    <div className="flex items-center gap-2 rounded-lg border border-[#C7E6DF] bg-[#F2FAF8] px-3 py-2 text-xs font-medium text-[#0F766E]">
+                      <MailCheck className="h-4 w-4 shrink-0" />
+                      <span>Reset link attached — enter your new password below.</span>
+                    </div>
+                  ) : (
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <label className="block text-xs font-medium text-slate-700">
+                          6-Digit Reset Code (from email)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForgotStep('request');
+                            setResetCode('');
+                            setError('');
+                            setNotice('');
+                          }}
+                          className="text-[11px] font-semibold text-[#0F766E] hover:underline"
+                        >
+                          Resend email
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        value={resetCode}
+                        onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="000000"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-center font-mono text-xl font-bold tracking-[0.35em] text-slate-900 outline-none transition-colors focus:border-[#0F766E]"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                      New Password (min 8 characters)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showNewPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="Enter new password"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 pr-10 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPassword((v) => !v)}
+                        aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                        className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-500 transition-colors hover:text-slate-900"
+                      >
+                        {showNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                      Confirm New Password
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Re-enter new password"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 pr-10 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword((v) => !v)}
+                        aria-label={
+                          showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'
+                        }
+                        className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-500 transition-colors hover:text-slate-900"
+                      >
+                        {showConfirmPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </>
+          ) : mode === 'register' && otpStep === 'verify' ? (
             <>
               <div className="rounded-xl border border-[#C7E6DF] bg-[#F2FAF8] p-4">
                 <div className="flex items-start gap-3">
@@ -784,18 +1010,48 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
               )}
 
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-700">
-                  Password {mode !== 'login' ? '(min 8 characters)' : ''}
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={mode === 'login' ? 1 : 8}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter password"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
-                />
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Password {mode !== 'login' ? '(min 8 characters)' : ''}
+                  </label>
+                  {mode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('forgot');
+                        setForgotStep('request');
+                        setResetToken('');
+                        setResetCode('');
+                        setNewPassword('');
+                        setConfirmPassword('');
+                        setError('');
+                        setNotice('');
+                      }}
+                      className="text-xs font-semibold text-[#EE2A24] hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={mode === 'login' ? 1 : 8}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter password"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 pr-10 text-sm text-slate-900 outline-none transition-colors focus:border-slate-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-500 transition-colors hover:text-slate-900"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -814,11 +1070,17 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
 
           <button
             type="submit"
-            disabled={busy || (mode === 'register' && otpStep === 'verify' && otpCode.length !== 6)}
+            disabled={
+              busy ||
+              (mode === 'register' && otpStep === 'verify' && otpCode.length !== 6) ||
+              (mode === 'forgot' && forgotStep === 'confirm' && !resetToken && resetCode.length !== 6)
+            }
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#EE2A24] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#C81E19] disabled:cursor-not-allowed disabled:opacity-60"
           >
             {mode === 'claim' ? (
               <ShieldCheck className="h-4 w-4" />
+            ) : mode === 'forgot' ? (
+              <MailCheck className="h-4 w-4" />
             ) : mode === 'register' ? (
               otpStep === 'verify' ? (
                 <MailCheck className="h-4 w-4" />
@@ -832,9 +1094,17 @@ export function AuthPanel({ authStatus, onAuthenticated, onClose, inline }: Auth
               {busy
                 ? mode === 'register' && otpStep === 'form'
                   ? 'Sending OTP...'
+                  : mode === 'forgot' && forgotStep === 'request'
+                  ? 'Sending Reset Email...'
+                  : mode === 'forgot' && forgotStep === 'confirm'
+                  ? 'Updating Password...'
                   : 'Verifying...'
                 : mode === 'claim'
                 ? 'Claim & Enter Workspace'
+                : mode === 'forgot'
+                ? forgotStep === 'confirm'
+                  ? 'Update Password'
+                  : 'Send Reset Email'
                 : mode === 'register'
                 ? otpStep === 'verify'
                   ? 'Verify OTP & Activate Account'

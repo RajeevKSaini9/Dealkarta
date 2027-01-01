@@ -147,6 +147,32 @@ export default function App() {
       return null;
     }
   });
+  const [resetParams, setResetParams] = useState<{ token: string; email: string } | null>(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const token = (sp.get('reset_token') || '').trim();
+      const email = (sp.get('reset_email') || '').trim();
+      if (token.length >= 32) {
+        return { token, email };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    if (!resetParams) return;
+    setAuthModalOpen(true);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('reset_token');
+      url.searchParams.delete('reset_email');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    } catch {
+      // ignore URL cleanup error
+    }
+  }, [resetParams]);
 
   const isStaff = Boolean(
     user &&
@@ -1246,7 +1272,13 @@ export default function App() {
         <AuthPanel
           authStatus={authStatus}
           onAuthenticated={handleAuthenticated}
-          onClose={() => setAuthModalOpen(false)}
+          initialResetToken={resetParams?.token || null}
+          initialResetEmail={resetParams?.email || null}
+          onClearResetToken={() => setResetParams(null)}
+          onClose={() => {
+            setAuthModalOpen(false);
+            setResetParams(null);
+          }}
         />
       )}
 
